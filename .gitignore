@@ -1,0 +1,15 @@
+backends/
+__pycache__/
+*.pyc
+out/
+solution.json
+modal-job.json
+.env
+*.key
+# Internal review/progress reports: never publish
+/QC-*.md
+/BUILDER-*.md
+/COPILOT-*.md
+/PROGRESS-*.md
+/RISET-*.md
+/TEST-*.md

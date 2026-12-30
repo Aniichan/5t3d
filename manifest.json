@@ -1,0 +1,462 @@
+{
+  "name": "5T3D",
+  "version": "0.4.0-prototype",
+  "schema_version": 1,
+  "architecture": "One stdlib-only Python CLI (5t3d.py) in front of fifteen separate, pinned external backends. Not a source merge; no backend source, binary, or model weights are bundled in this repository. Contracts between backends are files (GLB/PNG/STEP/.blend/scene.json/solution.json/evidence). Tested once, scoped (dummy/small scenes) - not production-hardened, not a photoreal claim.",
+  "license": "MIT for the 5T3D orchestrator code in this repository only (see LICENSE). Every backend keeps its own license (see THIRD-PARTY-LICENSES.md); nothing here relicenses other people's work.",
+  "notes": [
+    "Backends are installed externally with install.py (pinned commit or pinned SHA-256 verified before placement) into backends/<id>/, which is gitignored.",
+    "Status is fail-closed: a backend is READY only within its tested scope and only after its pin verifies. Not installed = NOT INSTALLED, exit 1.",
+    "Recipe/material/generator backends: the CLI prints status + a job spec only (modal_sent:false). It does not execute them and no hosted function is included.",
+    "GPL backends (RustBlender, Blosm) are optional and external. PartCrafter is on commercial HOLD. Infinigen output license is unclear (internal only). GNM and 3D New Era are conditional (see forbidden/untested)."
+  ],
+  "backends": [
+    {
+      "id": "bob",
+      "name": "Bob",
+      "kind": "binary",
+      "tier": "core",
+      "upstream": "https://github.com/Bndrwe/bob",
+      "role": "Scripted 3D modeling, path-traced PNG render, GLB export.",
+      "scope": "GLB parts load -> GLB + PNG render (tested once, scoped).",
+      "license": "MIT",
+      "license_note": "MIT; keep upstream copyright + license notice if redistributed.",
+      "forbidden": [],
+      "untested": [
+        "Full feature surface beyond the tested GLB pipeline."
+      ],
+      "proven_runs": [],
+      "readiness_gate": null,
+      "pinned_version": "1.3.3",
+      "pinned_sha256": "4dddf1efefe726e28ce609f941261d51837717cc09961dfd063032f098e5d7d0",
+      "pinned_size_bytes": 1249792,
+      "binary_candidates": [
+        "backends/bob/bob"
+      ],
+      "env_vars": [
+        "5T3D_BOB",
+        "4T3D_BOB"
+      ],
+      "version_args": [
+        [
+          "version"
+        ],
+        [
+          "--version"
+        ]
+      ]
+    },
+    {
+      "id": "sculta",
+      "name": "Sculta",
+      "kind": "binary",
+      "tier": "core",
+      "upstream": "https://github.com/wrong-nebula/sculta",
+      "role": "Scripted modeling (Sculta-Pipe), GLB scene output.",
+      "scope": "GLB scene feeding the Bob pipeline (tested once, scoped).",
+      "license": "MIT (since v0.6.0)",
+      "license_note": "MIT since v0.6.0; v0.5.1 and earlier were GPL-3.0-or-later. License is per pinned version.",
+      "forbidden": [],
+      "untested": [
+        "STEP/blueprint/preview paths not fully tested here."
+      ],
+      "proven_runs": [],
+      "readiness_gate": null,
+      "pinned_version": "0.6.0",
+      "pinned_sha256": "91d11f6c9a3937fb8270a67e3764d97b7f7d05cb6aa3e0a5afdb641c952fcd9c",
+      "pinned_size_bytes": 7596040,
+      "binary_candidates": [
+        "backends/sculta/sculta"
+      ],
+      "env_vars": [
+        "5T3D_SCULTA",
+        "4T3D_SCULTA"
+      ],
+      "version_args": [
+        [
+          "version"
+        ],
+        [
+          "--version"
+        ]
+      ]
+    },
+    {
+      "id": "rustblender",
+      "name": "RustBlender",
+      "kind": "binary",
+      "tier": "optional-gpl",
+      "upstream": "https://github.com/bearcraft-studios/rustblender",
+      "role": ".blend compatibility backend (external process only).",
+      "scope": "info + save --plain roundtrip of a trusted .blend headless; one GPU render dummy on Modal T4.",
+      "license": "GPL-3.0-or-later",
+      "license_note": "GPL-3.0-or-later as a whole. NOT bundled; install it yourself and meet GPL terms for that component. Blender is a trademark of the Blender Foundation; no endorsement.",
+      "forbidden": [
+        "Do not bundle into an MIT package without meeting GPL obligations.",
+        "Untrusted .blend files untested."
+      ],
+      "untested": [
+        "view/ui/bench",
+        "untrusted .blend files",
+        "local GPU render on the dev VM (no GPU)"
+      ],
+      "proven_runs": [],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_version": "0.0.1",
+      "pinned_sha256": "622693ffab4563108866a69bc215248c0cd9f2966c99a8954968d36f19507eb4",
+      "pinned_size_bytes": 57324176,
+      "binary_candidates": [
+        "backends/rustblender/rustblender"
+      ],
+      "env_vars": [
+        "5T3D_RUSTBLENDER",
+        "4T3D_RUSTBLENDER"
+      ],
+      "version_args": [],
+      "probe": {
+        "argv": [
+          "--help"
+        ],
+        "expected_exit": 2,
+        "expect_substring": "RustBlender"
+      },
+      "pinned_commit": "86f796ebf0c303e115ec1d98a2e8d25d1f7a63e5",
+      "pin_note": "SHA-256 pin is our stripped build artifact; a from-source build will differ and report PIN MISMATCH honestly. Build from the pinned commit and re-pin locally if you trust your build."
+    },
+    {
+      "id": "rust3d",
+      "name": "Rust3D",
+      "kind": "binary",
+      "tier": "core",
+      "upstream": "https://github.com/eedali/Rust3D",
+      "role": "3D studio core, headless commands, MCP over stdio.",
+      "scope": "CPU headless add-mesh/save/open/export GLB + MCP stdio; GPU render/picture dummy on Modal T4 (OIDN denoise off).",
+      "license": "MIT OR Apache-2.0",
+      "license_note": "MIT OR Apache-2.0 (recipient chooses); keep upstream NOTICE/third-party attributions if redistributed.",
+      "forbidden": [],
+      "untested": [
+        "Interactive GUI",
+        "bench",
+        "OIDN denoise"
+      ],
+      "proven_runs": [],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_version": "0.3.0",
+      "pinned_sha256": "11f6ce6429a5ea4e3c245e26acf9d3eef5c8ff9327275cfc50525e8bfa3251ff",
+      "pinned_size_bytes": 139575880,
+      "binary_candidates": [
+        "backends/rust3d/r3d"
+      ],
+      "env_vars": [
+        "5T3D_RUST3D",
+        "4T3D_RUST3D"
+      ],
+      "version_args": [],
+      "probe": {
+        "argv": [
+          "--help"
+        ],
+        "expected_exit": 0,
+        "expect_substring": "r3d render <file.r3d> [options]"
+      },
+      "pinned_commit": "4d1583d75d834fe842a7d1d9bf8a49eb28dc4b0b",
+      "pin_note": "SHA-256 pin is our stripped build artifact; a from-source build will differ and report PIN MISMATCH honestly. Build from the pinned commit and re-pin locally if you trust your build."
+    },
+    {
+      "id": "blender-anything",
+      "name": "blender-anything",
+      "kind": "solver",
+      "tier": "core",
+      "upstream": "https://github.com/TiElixir/blender-anything",
+      "role": "Scene reconstruction solver with measured/estimated/guessed evidence labels.",
+      "scope": "Local solver scene.json -> solution.json (synthetic courtyard: 24 cameras, 61 points, median 1.31px). Real Blender build/render stage is a self-hosted GPU job, not included.",
+      "license": "MIT",
+      "license_note": "MIT. Real Blender (GPL) is a separate program, never linked or bundled here.",
+      "forbidden": [],
+      "untested": [
+        "Raw phone video frames/marking stage",
+        "non-courtyard real scenes end-to-end"
+      ],
+      "proven_runs": [],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "04adc9f1490c1af231711d3dea0bd6f707900f00",
+      "solver_script": "backends/blender-anything/skills/blender-anything/scripts/solve_scene.py",
+      "pinned_sha256": "3b32c558cc6c31fbb2a40e2e28c582e3666b0ddcd5ef5496d94efb7ac312cb03",
+      "pinned_size_bytes": 26140
+    },
+    {
+      "id": "material-maker",
+      "name": "Material Maker",
+      "kind": "material",
+      "tier": "optional",
+      "upstream": "https://github.com/RodZill4/material-maker",
+      "role": "Procedural material authoring (external).",
+      "scope": "Export of the bundled bricks .ptex to PNG maps (albedo/height/normal/ORM) at 512/1024 via a Godot 4.8 debug-export build on Modal CPU, once.",
+      "license": "MIT",
+      "license_note": "MIT (source, Godot, bundled bricks); community website assets are per-asset licensed and excluded. Keep Godot/font notices if redistributing builds.",
+      "forbidden": [
+        "Do not use the release binary for software rendering (segfault observed).",
+        "website: community assets excluded."
+      ],
+      "untested": [
+        "GUI",
+        "custom materials",
+        "local run",
+        "sizes other than 512/1024"
+      ],
+      "proven_runs": [
+        "size-512",
+        "size-1024"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "bc8ed144edba4229d50913ad485664b7bc40b6af"
+    },
+    {
+      "id": "infinigen",
+      "name": "Infinigen",
+      "kind": "generator",
+      "tier": "internal-output-license-unclear",
+      "upstream": null,
+      "role": "Procedural scene/asset generator (external, internal use).",
+      "scope": "Internal renders only: livingroom 2 seeds (Cycles) + sofa/bricks, minimal install without submodules, on Modal T4.",
+      "license": "BSD-3-Clause (code); output license UNCLEAR",
+      "license_note": "Code BSD-3-Clause; OUTPUT license is UNCLEAR. Outputs are internal-only here: do not distribute or use commercially until clarified. GPL submodule not touched.",
+      "forbidden": [
+        "Do not distribute/commercialize outputs (license unclear).",
+        "Flask compare.py forbidden in this scope."
+      ],
+      "untested": [
+        "terrain/OpenGL GT/fluid",
+        "USD/FBX export",
+        "local run"
+      ],
+      "proven_runs": [
+        "livingroom-seed42",
+        "livingroom-seed7",
+        "sofa-seed3",
+        "bricks-torus-seed0"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "3a33ea7191a9cece395eb572ee6136643b3c2a80"
+    },
+    {
+      "id": "floorcery",
+      "name": "Floorcery",
+      "kind": "recipe",
+      "tier": "optional",
+      "upstream": "https://github.com/kafk3d/floorcery",
+      "role": "Floor-plan editor with MCP bridge (external).",
+      "scope": "Static editor + live-tab MCP in dev mode only; 54.68 m2 plan, contractor ZIP/SVG, PDF only via Chromium print-to-PDF. Independent QC passed scoped 38/38.",
+      "license": "MIT (assets CC0)",
+      "license_note": "MIT, assets CC0; keep MIT notice if redistributed.",
+      "forbidden": [
+        "No GLB/OBJ export exists at this pin: not a mesh path.",
+        "tesseract.js CDN OCR forbidden/untested.",
+        "Hosted MCP forbidden in this scope."
+      ],
+      "untested": [
+        "GLB/OBJ export (absent)",
+        "OCR",
+        "markup single-quote escaping",
+        "ZIP via UI click",
+        "3D walkthrough/sunlight"
+      ],
+      "proven_runs": [
+        "static-editor-loopback",
+        "dev-mcp-denah-54.68m2",
+        "contractor-zip-svg-pdf",
+        "markup-jahat-xss-aman"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "a471b9bd17f8e6c1480e3d52974aecd5bfe21b7a"
+    },
+    {
+      "id": "mesh2motion",
+      "name": "Mesh2Motion",
+      "kind": "recipe",
+      "tier": "optional",
+      "upstream": "https://github.com/Mesh2Motion/mesh2motion-app",
+      "role": "Rig/animation library (external).",
+      "scope": "Build + serve index + structured library inventory (9 rigs/342 animations) only.",
+      "license": "MIT (assets CC0 default; some variants CC-BY/CC-SA 4.0)",
+      "license_note": "MIT code; assets CC0 by default, some variants CC-BY (attribution) / CC-SA 4.0 (share-alike) per asset. Do not generalize CC0.",
+      "forbidden": [
+        "Do not claim GUI/rigging/export works (unproven).",
+        "Loopback only (16 npm audit findings not yet triaged per prod package).",
+        "Trusted GLB only."
+      ],
+      "untested": [
+        "GUI import->rig->export in a real browser",
+        "headless rigging/export",
+        "npm vulnerability triage"
+      ],
+      "proven_runs": [
+        "build-serve-index-loopback",
+        "pustaka-9-rig-342-animasi",
+        "glb-v2-11-file-terparse"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "342da14956893dab0d2a4687588c2ce09f423e01"
+    },
+    {
+      "id": "triposg",
+      "name": "TripoSG",
+      "kind": "recipe",
+      "tier": "optional",
+      "upstream": "https://github.com/VAST-AI-Research/TripoSG",
+      "role": "Image-to-geometry (external).",
+      "scope": "Two synthetic RGBA inputs only; simplified 50k-face GLB, POSITION-only (no normals/material/texture).",
+      "license": "MIT (code+weights; DINOv2 encoder Apache-2.0)",
+      "license_note": "MIT code+weights; DINOv2 encoder Apache-2.0. RMBG-1.4 (non-commercial) and FlashVDM/diso are forbidden in this scope.",
+      "forbidden": [
+        "Never download/use RMBG-1.4.",
+        "FlashVDM off always (use_flash_decoder=False).",
+        "RGBA pre-segmented input only."
+      ],
+      "untested": [
+        "Real photos",
+        "normals/material/texture",
+        "watertightness"
+      ],
+      "proven_runs": [
+        "cube-sintetis-50k",
+        "sphere-sintetis-50k"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "a2fce33522cebc080247ad35ab811aeeedc19581"
+    },
+    {
+      "id": "blosm",
+      "name": "Blosm",
+      "kind": "recipe",
+      "tier": "optional-gpl",
+      "upstream": "https://github.com/vvoovv/blosm",
+      "role": "OpenStreetMap import for Blender (external).",
+      "scope": "Local synthetic .osm import: 12 buildings as one combined mesh. Roads were MISSING from the GLB output.",
+      "license": "GPL-3.0-or-later (OSM data ODbL+attribution)",
+      "license_note": "GPL-3.0-or-later. NOT bundled; distributing it requires GPL source+license. OSM data is ODbL, attribution required.",
+      "forbidden": [
+        "Google 3D Tiles / Pro / realistic mode excluded.",
+        "Untrusted PML styles forbidden.",
+        "No online OSM download/API key in this scope."
+      ],
+      "untested": [
+        "Roads/parks/water as GLB objects",
+        "per-building objects",
+        "large real-city .osm"
+      ],
+      "proven_runs": [
+        "osm-sintetis-lokal-12-bangunan"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "152cdd27128672ed4a6f45a32f25cf7122cc98df"
+    },
+    {
+      "id": "partcrafter",
+      "name": "PartCrafter",
+      "kind": "recipe",
+      "tier": "hold-commercial",
+      "upstream": "https://github.com/wgsxm/PartCrafter",
+      "role": "Image-to-parts generation (external, HOLD).",
+      "scope": "Three runs (8/12/5 parts) on bundled images with near-white alpha threshold; stray parts present; POSITION-only part GLBs.",
+      "license": "MIT code+weight card; commercial HOLD (encoder exception unclear)",
+      "license_note": "MIT code and MIT weight card, BUT commercial/bundling HOLD: an encoder license exception is unclear. Internal evaluation only until clarified.",
+      "forbidden": [
+        "Commercial use/bundling on HOLD.",
+        "RMBG-1.4 and Gemini/VLM paths forbidden.",
+        "Raw setup.sh forbidden."
+      ],
+      "untested": [
+        "Real photos / true alpha segmentation",
+        "stray-part cleanup",
+        "encoder license exception"
+      ],
+      "proven_runs": [
+        "np8-p8-s42",
+        "np12-p12-s7",
+        "np5-p5-s123"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "3d773bf02fad51c7ab31a5615573fec93b287b30"
+    },
+    {
+      "id": "gnm",
+      "name": "GNM",
+      "kind": "recipe",
+      "tier": "optional-conditional",
+      "upstream": null,
+      "role": "Parametric head model (external, conditional).",
+      "scope": "Default head, zero parameters, CPU: 17,821 vertices / 35,324 faces. Honestly: empty eyes, bald, plastic-looking template, not a finished character.",
+      "license": "Apache-2.0 (code+head weights)",
+      "license_note": "Apache-2.0 code + head weights (google/gnm-v4). Conditions before wider use: pin script dependencies exactly and complete a full root scan.",
+      "forbidden": [
+        "Extras [all]/mitsuba/notebook/demo/TensorFlow/opencv excluded.",
+        "Do not claim a finished character."
+      ],
+      "untested": [
+        "Photo/prediction path",
+        "texture/UDIM render",
+        "dependency pinning + full root scan"
+      ],
+      "proven_runs": [
+        "head-default-parameter-nol"
+      ],
+      "readiness_gate": "dummy-lolos-syarat-qc-belum-beres",
+      "pinned_commit": "aa3c1150a8b0ab75304cd8784a840accb5a47f0c"
+    },
+    {
+      "id": "nedo",
+      "name": "NeDO",
+      "kind": "recipe",
+      "tier": "optional",
+      "upstream": null,
+      "role": "GPU cloth simulation (external).",
+      "scope": "Procedural cloth-sphere rollout, 7 frames / 60 steps on T4, inference only with a clean checkpoint.",
+      "license": "Apache-2.0 code; clean checkpoint is a third-party claim",
+      "license_note": "Apache-2.0 code; the clean checkpoint is a third-party claim, provenance NOT proven. No commercial provenance claim.",
+      "forbidden": [
+        "Upstream checkpoint/prepare_data/pickle/training forbidden.",
+        "smplx / examples-zip / Drive data forbidden."
+      ],
+      "untested": [
+        "Large scenes",
+        "body contact",
+        "provenance verification"
+      ],
+      "proven_runs": [
+        "cloth-sphere-rollout-7-frame-60-step"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "b857e4536ba1306a8d610349a8e7eb1da46634e9"
+    },
+    {
+      "id": "3d-new-era",
+      "name": "3D New Era",
+      "kind": "recipe",
+      "tier": "optional-conditional",
+      "upstream": "https://github.com/3dneweraai/3d-new-era-ai",
+      "role": "Building/joinery studio with local MCP HTTP server (external, conditional).",
+      "scope": "Quick profile, MCP HTTP loopback Bearer-only -> GLB + cut-list CSV + plan/view PNG/SVG, telemetry off, empty plugins. Independent QC: PASS scoped WITH residual, 36/37.",
+      "license": "MIT OR Apache-2.0",
+      "license_note": "MIT OR Apache-2.0. Residuals are security, not license: query-token auth exists by design, host check covers /mcp only, 13 relevant OSV + 5 unmaintained recorded, not clean.",
+      "forbidden": [
+        "Query-token (?token=) must NEVER be used; the 5T3D wrapper is Bearer-header-only.",
+        "Relay/cloud/agent egress and non-empty plugins forbidden.",
+        "Loopback + token only; never bind non-loopback or run tokenless.",
+        "Release build untested: do not claim it clean (tunnel/update-check)."
+      ],
+      "untested": [
+        "GLB opened in Bob/Blender pipeline",
+        "release build, stdio MCP, GUI",
+        "OSV reachability (heapless/zbus)",
+        "full root scan"
+      ],
+      "proven_runs": [
+        "mcp-http-loopback-bearer-glb-rumah-dummy",
+        "cut-list-csv-plan-view-png-svg"
+      ],
+      "readiness_gate": "lolos-qc-dummy",
+      "pinned_commit": "c8f6a228751fc6936c1cffe0f9080b1856ee9ec0"
+    }
+  ]
+}
