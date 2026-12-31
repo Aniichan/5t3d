@@ -84,6 +84,114 @@ blender-anything) because their tested scope is recorded in the table and
 manifest `scope`, not as recipe runs. Empty there does not mean untested,
 and non-empty elsewhere does not mean production-proven.
 
+## How the 15 tools connect
+
+**GLB is the currency between tools.** Most backends either produce a
+GLB mesh, consume one, or sit beside the GLB path producing a side
+artifact (PNG maps, a cut-list, a contractor ZIP/SVG, a
+`solution.json`). The map below is how the fifteen *roles and file
+formats* fit together.
+
+> **Honest label, read this first:** this is a map of roles and
+> formats, **not automatic orchestration that runs from this CLI**.
+> Only **Bob, Sculta, and the blender-anything solver are local
+> executors in this repository** (3/15). **RustBlender and Rust3D are
+> probe-only, BYO binary** — this CLI can probe a pinned binary you
+> supply, it does not execute their pipelines. The **other 10 are
+> catalog/job-spec only**: calling them here prints a job spec
+> (`modal_sent:false`, exit 1) and executes nothing. Moving a file
+> from one stage to the next — running a catalog backend at all — is
+> your own isolated job, inside each backend's `forbidden`/`untested`
+> boundaries in [`manifest.json`](manifest.json). No command in this
+> CLI chains these stages for you.
+
+### The main mesh-to-render flow
+
+```text
+  TripoSG ──────┐
+  (image→mesh)  │
+                ├── GLB mesh ──> Mesh2Motion ──> Material Maker ──> Bob ──> PNG
+  PartCrafter ──┘                (rig/animate)   (PBR PNG maps)     (render)
+  (part mesh, HOLD)                                                    ▲
+                                                                       │
+  Sculta (CAD / STEP / blueprint ──> GLB) ─────────────────────────────┘
+```
+
+- **TripoSG** turns a pre-segmented RGBA image into a mesh GLB
+  (tested scope: synthetic inputs, POSITION-only GLB; real photos
+  untested). **PartCrafter** builds a mesh from parts instead
+  (tested scope: 3 part runs, stray parts present) — and it is on
+  **commercial HOLD**: internal evaluation only until its encoder
+  license exception is clarified. Either way, the output that
+  travels onward is a GLB.
+- **Mesh2Motion** is the rigging/animation stage for a character
+  mesh: GLB in, rigged/animated character out, in the intended
+  pipeline. Honest caveat: here only its build + serve + library
+  inventory were proven; GUI import→rig→export is **unproven**, so
+  treat this stage as a role on the map, not a proven handoff.
+- **Material Maker** produces the PBR texture maps (PNG, tested at
+  512/1024 via Godot debug-export, once) that dress a mesh. It does
+  not consume or emit GLB; its PNG maps travel beside the mesh.
+- **Bob** is the end of the line that actually runs here: scene/GLB
+  in, GLB + rendered PNG out, as a local executor in this CLI.
+
+### The other branches
+
+- **Sculta → Bob:** Sculta is the CAD/STEP/blueprint side — precise,
+  authored geometry rather than generated mesh — emitting GLB that
+  feeds the same Bob render stage. Sculta and Bob are both local
+  executors here, so this is the one multi-tool leg you can run
+  end-to-end from this CLI today (separate `--out` dirs; both write
+  `scene.glb`).
+- **Floorcery (floor plans):** a floor-plan editor whose contractor
+  output is a **ZIP/SVG package. No GLB export exists** at this pin,
+  so Floorcery does not feed the mesh pipeline — its output is a
+  document for a contractor, not geometry for Bob.
+- **Blosm (city from OpenStreetMap):** OSM data in, city GLB out
+  (tested scope: local synthetic `.osm`, 12 buildings as one mesh).
+  Caveat: **roads are missing from the GLB** output. GPL-3.0-or-later,
+  external; OSM data is ODbL.
+- **Infinigen (procedural worlds):** generates whole indoor/outdoor
+  worlds, but it is **internal only** — its output license is
+  unclear, so do not distribute or commercialize its outputs. It is
+  not a public pipeline stage.
+- **GNM (parametric head):** a parametric head model (tested scope:
+  default head only — empty eyes, bald, plastic). A head source for
+  a character pipeline in role; BYO source, dependency pinning and
+  a full scan still required, and it is not a finished character.
+- **NeDO (cloth):** cloth simulation (tested scope: cloth-sphere
+  rollout, 7 frames). The cloth stage beside a character/mesh
+  pipeline in role; BYO source, checkpoint provenance is a
+  third-party claim, body-contact cloth untested.
+- **3D New Era (buildings):** building generation emitting **GLB +
+  a cut-list** (tested over loopback MCP, Bearer-header only; see
+  the query-token residual below). The GLB can travel onward like
+  any mesh; the cut-list is the construction side artifact.
+- **blender-anything (reconstruction solver):** the video/camera
+  branch. A marked-up `scene.json` (camera/point observations from
+  video or photos) goes into the solver — a local executor here —
+  and `solution.json` comes out. The Blender build/render stage
+  after the solver is a self-hosted job that is **not included** in
+  this repository; `--modal` writes a job spec only.
+- **RustBlender (`.blend` / render):** the Blender-file branch —
+  trusted `.blend` info + save roundtrip headless, one GPU render
+  dummy. Probe-only, BYO binary, GPL-3.0-or-later and not bundled;
+  this CLI does not execute it.
+- **Rust3D (engine / headless GLB):** the engine branch — CPU
+  headless add-mesh/save/open/export GLB + MCP stdio dummy-tested.
+  Probe-only, BYO binary; this CLI does not execute it. In role it
+  is where a GLB could be opened, edited, and re-exported headless
+  or loaded into an engine scene — once an executor lands.
+
+So the fifteen divide by where they sit relative to the GLB: mesh
+sources (TripoSG, PartCrafter, Sculta, Blosm, 3D New Era, GNM),
+mesh stages (Mesh2Motion rig/animation, NeDO cloth, Material Maker
+PBR maps beside the mesh), render/engine ends (Bob, RustBlender,
+Rust3D), and off-GLB branches (Floorcery ZIP/SVG, Infinigen
+internal worlds, blender-anything `solution.json`). Only the Bob,
+Sculta, and solver legs execute from this CLI; everything else on
+this map is a role and a file format you wire together yourself.
+
 ### Residuals you must know about
 
 - **3D New Era query-token:** its local server accepts `?token=` auth by

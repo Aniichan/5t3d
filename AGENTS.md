@@ -60,6 +60,41 @@ Scene scripts are code: run only scripts you trust. Sculta runs
 script's `load()` paths are the author's responsibility.
 Self-contained scripts are the tested scope.
 
+## Pipeline map
+
+GLB is the currency between tools. This is a map of roles and file
+formats, **not automatic orchestration that runs from this CLI**:
+only Bob, Sculta, and the blender-anything solver are local
+executors here; RustBlender/Rust3D are probe-only BYO; the other 10
+are catalog/job-spec (`modal_sent:false`, exit 1, nothing executed).
+No command here chains stages — wiring files between backends is
+your own isolated job, inside each backend's `forbidden`/`untested`
+in `manifest.json`. Never report a catalog stage as executed.
+
+- Main flow (roles): TripoSG (image→mesh GLB) / PartCrafter
+  (part mesh, **commercial HOLD**, internal evaluation only) →
+  Mesh2Motion (rig/animation; GUI rig/export **unproven** here) →
+  Material Maker (PBR PNG maps beside the mesh) → Bob (render PNG;
+  local executor).
+- Sculta (CAD/STEP/blueprint → GLB, local executor) → Bob. The one
+  multi-tool leg runnable end-to-end from this CLI today.
+- Floorcery: floor plans → contractor ZIP/SVG. **No GLB export
+  exists**; it does not feed the mesh pipeline.
+- Blosm: OpenStreetMap city → GLB, but **roads missing from GLB**.
+  GPL, external; OSM data ODbL.
+- Infinigen: procedural worlds, **internal only** (output license
+  unclear; never distribute/commercialize outputs).
+- GNM: parametric head (default head only; BYO source, pinning +
+  full scan still required). NeDO: cloth simulation (BYO source,
+  checkpoint provenance unproven). 3D New Era: buildings → GLB +
+  cut-list (Bearer-header only; query-token residual).
+- blender-anything: video/camera reconstruction solver,
+  `scene.json` → `solution.json` (local executor); the Blender
+  build/render stage after it is not included here.
+- RustBlender: `.blend` info/save/render branch, probe-only BYO,
+  GPL not bundled. Rust3D: engine/headless GLB branch, probe-only
+  BYO. Neither executes through this CLI.
+
 ## Hard rules
 
 - **Do not edit `manifest.json`** (or the `LOCKED` table in
