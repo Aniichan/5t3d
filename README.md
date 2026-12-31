@@ -104,9 +104,10 @@ and non-empty elsewhere does not mean production-proven.
 
 Requirements: Python 3.10+, git (for clone backends). No pip dependencies.
 Bob/Sculta public artifacts are **linux-x86_64 only**.
+New here? Follow the step-by-step [TUTORIAL.md](TUTORIAL.md) from fresh clone to GLB + PNG output.
 
 ```bash
-git clone <this-repo> 5t3d && cd 5t3d
+git clone https://github.com/Aniichan/5t3d && cd 5t3d
 python3 install.py list
 python3 5t3d.py status            # honest: 0/15 EXECUTOR-READY, exit 1
 ```
@@ -153,13 +154,13 @@ public download recorded here matches them, so they are BYO.
 
 ```bash
 python3 5t3d.py status [--json] [--no-version-probe]
-python3 5t3d.py doctor
+python3 5t3d.py doctor          # probes installed backends like status; exit 1 until 15/15 (add --no-version-probe to execute no backend)
 python3 5t3d.py backends
 python3 5t3d.py bob examples/tiny.pipe --out out/        # GLB + PNG, local
-python3 5t3d.py sculta examples/tiny.pipe --out out/     # GLB, local
-python3 5t3d.py reconstruct scene.json --out out/        # local solver
-python3 5t3d.py reconstruct scene.json --out out/ --modal  # + job spec, sends nothing
-python3 5t3d.py evidence out/evidence.json
+python3 5t3d.py sculta examples/tiny.pipe --out out-sculta/  # GLB, local (separate dir: same out/ would clash on scene.glb)
+python3 5t3d.py reconstruct scene.json --out out/        # local solver -> out/solution.json; scene.json is yours, no sample bundled, format is upstream blender-anything's
+python3 5t3d.py reconstruct scene.json --out out/ --modal --force  # + job spec, sends nothing; --force because solution.json already exists
+python3 5t3d.py evidence out/solution.json  # count measured/estimated/guessed labels in that file; zero = evidence stage absent/untested, not clean. No command here writes evidence.json
 python3 5t3d.py material --size 1024 --json   # job spec only, executes nothing, exit 1
 python3 5t3d.py floorcery --json              # same for every recipe backend
 python3 5t3d.py 3d-new-era --json

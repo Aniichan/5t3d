@@ -51,8 +51,8 @@ explicit flag (`--accept-gpl`, `--accept-hold`, `--accept-internal`,
 
 ```bash
 python3 5t3d.py bob examples/tiny.pipe --out out/       # out/scene.glb + out/scene.png
-python3 5t3d.py sculta examples/tiny.pipe --out out/    # out/scene.glb
-python3 5t3d.py reconstruct scene.json --out out/       # solver -> out/solution.json
+python3 5t3d.py sculta examples/tiny.pipe --out out-sculta/  # out-sculta/scene.glb (separate dir: same out/ would clash on scene.glb)
+python3 5t3d.py reconstruct scene.json --out out/       # solver -> out/solution.json; scene.json is yours, no sample bundled
 ```
 
 Scene scripts are code: run only scripts you trust. Sculta runs
