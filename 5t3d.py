@@ -6,29 +6,39 @@ Backends keep their own licenses; none are bundled here.
 
 Architecture: each backend is an external program installed by
 install.py at a pinned commit or pinned SHA-256. Binary/solver
-hashes are verified before execution; clone backends are READY
-only after HEAD + clean-tree re-verification (a pin record alone
-is never enough). Contracts between backends are files (GLB, PNG,
-STEP, .blend, scene.json, solution.json, evidence reports).
-This is NOT a source merge.
+hashes are verified before execution; clone backends are
+INSTALLED-VERIFIED only after HEAD + clean-tree re-verification
+(a pin record alone is never enough). INSTALLED-VERIFIED means
+the pin verifies; EXECUTOR-READY additionally means this CLI
+really executes the backend locally (Bob, Sculta, and the
+blender-anything solver). Rust3D and RustBlender are probe-only;
+every other backend is catalog / job-spec only here, however well
+its pin verifies. Contracts
+between backends are files (GLB, PNG, STEP, .blend, scene.json,
+solution.json, evidence reports). This is NOT a source merge.
 
 Honest status: every backend was tested ONCE, within a narrow dummy
-scope (see manifest.json "scope"/"untested"). READY means ready
-within that scope only - not production, not commercial clearance,
-not a quality claim. GPL backends are optional/external, PartCrafter
-is on commercial HOLD, Infinigen output license is unclear
-(internal only), GNM / 3D New Era are conditional.
+scope (see manifest.json "scope"/"untested"). Executor-ready
+means ready within that scope only - not production, not
+commercial clearance, not a quality claim. GPL backends are
+optional/external, PartCrafter is on commercial HOLD, Infinigen
+output license is unclear (internal only), GNM / 3D New Era are
+conditional.
 
 Commands:
   status / doctor / backends   readiness, pins, licenses
+  bob scene.pipe --out DIR     local Bob executor: GLB + PNG
+  sculta scene.pipe --out DIR  local Sculta executor: GLB
   material / infinigen / <recipe>  status + job spec only, no execution
   reconstruct scene.json --out DIR [--modal]
                                local solver; --modal writes a job
                                spec only (modal_sent:false, no send)
   evidence FILE                count measured/estimated/guessed labels
 
-Exit codes: 0 ready/success, 1 not ready (honest report), 2 bad
-arguments or invalid manifest.
+Exit codes: 0 executor-ready/success, 1 not executor-ready
+(honest report, not a crash), 2 bad arguments or invalid manifest.
+Job-spec commands therefore exit 1 even when their clone is
+INSTALLED-VERIFIED: nothing was executed.
 
 Manifest trust boundary: manifest.json is trusted config, and the
 validator locks every security-relevant field to the values in
@@ -42,11 +52,13 @@ Python 3.10+ standard library only.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -57,19 +69,29 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.4.0-prototype"
+try:
+    import fcntl
+except ImportError:  # non-POSIX: install fails closed below
+    fcntl = None
+
+VERSION = "0.5.0-prototype"
 EXPECTED_IDS = ("bob", "sculta", "rustblender", "rust3d",
                 "blender-anything", "material-maker", "infinigen",
                 "floorcery", "mesh2motion", "triposg", "blosm",
                 "partcrafter", "gnm", "nedo", "3d-new-era")
 RECIPE_IDS = ("floorcery", "mesh2motion", "triposg", "blosm",
               "partcrafter", "gnm", "nedo", "3d-new-era")
+# Backends this CLI really executes locally. Everything else is
+# probe-only (binary pin + version/help) or job-spec only, and can
+# be INSTALLED-VERIFIED without ever being EXECUTOR-READY here.
+EXECUTOR_IDS = ("bob", "sculta", "blender-anything")
 # Locked identity per backend: EVERY security-relevant manifest field
 # is locked to the exact value below (kind, tier, license, license
 # note, name, role, scope, forbidden, untested, proven_runs,
 # readiness_gate, upstream, pinned commit/version, pinned SHA-256,
 # pinned size, binary_candidates, solver_script, env_vars,
-# version_args, probe, pin_note). Editing the manifest to widen
+# version_args, probe, pin_note, public_artifact). Editing the
+# manifest to widen
 # scope, swap a hash/binary/solver/upstream, drop a forbidden entry,
 # or invent a proven run is rejected (exit 2). Fields locked to
 # _ABSENT must not appear at all. Changing any locked value requires
@@ -81,7 +103,7 @@ _LOCK_FIELDS = ("name", "kind", "tier", "upstream", "role", "scope",
                 "proven_runs", "readiness_gate", "pinned_version",
                 "pinned_commit", "pinned_sha256", "pinned_size_bytes",
                 "binary_candidates", "solver_script", "env_vars",
-                "version_args", "probe", "pin_note")
+                "version_args", "probe", "pin_note", "public_artifact")
 
 
 def _locked(**kw):
@@ -106,26 +128,37 @@ LOCKED = {
         forbidden=[],
         untested=["Full feature surface beyond the tested GLB pipeline."],
         proven_runs=[], readiness_gate=None, pinned_version="1.3.3",
+        pinned_commit="1eb7333bbe6519fb262b0d6adef35cf2fdd2a074",
         pinned_sha256="4dddf1efefe726e28ce609f941261d51837717cc09961dfd063032f098e5d7d0",
         pinned_size_bytes=1249792,
         binary_candidates=["backends/bob/bob"],
         env_vars=["5T3D_BOB", "4T3D_BOB"],
-        version_args=[["version"], ["--version"]]),
+        version_args=[["version"], ["--version"]],
+        public_artifact={
+            "url": "https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-linux-x86_64",
+            "platform": "linux-x86_64"}),
     "sculta": _locked(
         name="Sculta", kind="binary", tier="core",
         upstream="https://github.com/wrong-nebula/sculta",
         role="Scripted modeling (Sculta-Pipe), GLB scene output.",
         scope="GLB scene feeding the Bob pipeline (tested once, scoped).",
         license="MIT (since v0.6.0)",
-        license_note="MIT since v0.6.0; v0.5.1 and earlier were GPL-3.0-or-later. License is per pinned version.",
+        license_note="MIT since v0.6.0; v0.5.1 and earlier were GPL-3.0-or-later. License is per pinned version. Keep upstream copyright + license notice if redistributed.",
         forbidden=[],
         untested=["STEP/blueprint/preview paths not fully tested here."],
         proven_runs=[], readiness_gate=None, pinned_version="0.6.0",
+        pinned_commit="b7079ac750f59270f8466f65af9dbf2e28db71de",
         pinned_sha256="91d11f6c9a3937fb8270a67e3764d97b7f7d05cb6aa3e0a5afdb641c952fcd9c",
         pinned_size_bytes=7596040,
         binary_candidates=["backends/sculta/sculta"],
         env_vars=["5T3D_SCULTA", "4T3D_SCULTA"],
-        version_args=[["version"], ["--version"]]),
+        version_args=[["version"], ["--version"]],
+        public_artifact={
+            "url": "https://github.com/wrong-nebula/sculta/releases/download/v0.6.0/sculta-linux-x86_64-musl.tar.gz",
+            "platform": "linux-x86_64",
+            "archive_sha256": "60230f20dfc6f1474a45084d6529aa972d3f99ad74d78e13446e5ce0f9fa7345",
+            "archive_size_bytes": 6942217,
+            "archive_member": "sculta"}),
     "rustblender": _locked(
         name="RustBlender", kind="binary", tier="optional-gpl",
         upstream="https://github.com/bearcraft-studios/rustblender",
@@ -340,13 +373,14 @@ LOCKED = {
 # Locked top-level claims (name/version/architecture/license/notes).
 LOCKED_TOP = {
     "name": "5T3D",
-    "version": "0.4.0-prototype",
-    "architecture": "One stdlib-only Python CLI (5t3d.py) in front of fifteen separate, pinned external backends. Not a source merge; no backend source, binary, or model weights are bundled in this repository. Contracts between backends are files (GLB/PNG/STEP/.blend/scene.json/solution.json/evidence). Tested once, scoped (dummy/small scenes) - not production-hardened, not a photoreal claim.",
+    "version": "0.5.0-prototype",
+    "architecture": "One stdlib-only Python CLI (5t3d.py) in front of fifteen separate, pinned external backends. Not a source merge; no backend source, binary, or model weights are bundled in this repository. Bob, Sculta, and the blender-anything solver execute locally through this CLI; Rust3D and RustBlender are probe-only; every other backend is catalog/job-spec only here. Contracts between backends are files (GLB/PNG/STEP/.blend/scene.json/solution.json/evidence). Tested once, scoped (dummy/small scenes) - not production-hardened, not a photoreal claim.",
     "license": "MIT for the 5T3D orchestrator code in this repository only (see LICENSE). Every backend keeps its own license (see THIRD-PARTY-LICENSES.md); nothing here relicenses other people's work.",
     "notes": [
         "Backends are installed externally with install.py (pinned commit or pinned SHA-256 verified before placement) into backends/<id>/, which is gitignored.",
-        "Status is fail-closed: a backend is READY only within its tested scope and only after its pin verifies. Not installed = NOT INSTALLED, exit 1.",
-        "Recipe/material/generator backends: the CLI prints status + a job spec only (modal_sent:false). It does not execute them and no hosted function is included.",
+        "Status is fail-closed and split: INSTALLED-VERIFIED means the pin verifies; EXECUTOR-READY additionally means this CLI executes the backend locally (Bob, Sculta, blender-anything solver). Not installed = NOT INSTALLED, exit 1.",
+        "Bob and Sculta install from pinned public upstream release artifacts (linux-x86_64 only), downloaded by install.py and verified against the pinned size + SHA-256 before placement; no backend binary is bundled or republished here.",
+        "Recipe/material/generator backends: the CLI prints status + a job spec only (modal_sent:false, exit 1). It does not execute them and no hosted function is included.",
         "GPL backends (RustBlender, Blosm) are optional and external. PartCrafter is on commercial HOLD. Infinigen output license is unclear (internal only). GNM and 3D New Era are conditional (see forbidden/untested).",
     ],
 }
@@ -529,6 +563,38 @@ def _validate_backend_types(b: dict, where: str) -> str | None:
                 or len(probe["expect_substring"]) > 200):
             return (f"{where}.probe.expect_substring must be a "
                     "non-empty string (empty would always match)")
+    if "public_artifact" in b:
+        art = b["public_artifact"]
+        plain = {"url", "platform"}
+        archived = plain | {"archive_sha256", "archive_size_bytes",
+                            "archive_member"}
+        if not isinstance(art, dict) or set(art) not in (plain, archived):
+            return (f"{where}.public_artifact must have exactly "
+                    "{url, platform} or {url, platform, archive_sha256, "
+                    "archive_size_bytes, archive_member}")
+        url = art["url"]
+        if (not isinstance(url, str)
+                or not url.startswith("https://github.com/")
+                or any(c.isspace() for c in url)
+                or "?" in url or "#" in url
+                or re.search(r"://[^/]*@", url)):
+            return (f"{where}.public_artifact.url must be a plain "
+                    "https://github.com/ URL without credentials/query")
+        if art["platform"] != "linux-x86_64":
+            return f"{where}.public_artifact.platform is locked to linux-x86_64"
+        if set(art) == archived:
+            if (not isinstance(art["archive_sha256"], str)
+                    or not _SHA_RE.match(art["archive_sha256"])):
+                return f"{where}.public_artifact.archive_sha256 malformed"
+            size = art["archive_size_bytes"]
+            if (not isinstance(size, int) or isinstance(size, bool)
+                    or not 0 < size <= MAX_HASH_BYTES):
+                return f"{where}.public_artifact.archive_size_bytes malformed"
+            member = art["archive_member"]
+            if (not isinstance(member, str)
+                    or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", member)):
+                return (f"{where}.public_artifact.archive_member must be "
+                        "a plain basename")
     if "pin_note" in b:
         if not isinstance(b["pin_note"], str) or not b["pin_note"].strip():
             return f"{where}.pin_note must be a non-empty string"
@@ -777,7 +843,7 @@ def check_binary(entry: dict, base: Path, probe: bool, result: dict) -> dict:
         result["status"] = "PIN MISMATCH"
         return result
     if not probe:
-        result["status"] = "READY"
+        result["status"] = "INSTALLED-VERIFIED"
         result["verification"] = "sha256+size"
         result["warnings"].append(
             "pin hash matches; version not verified (--no-version-probe)")
@@ -790,7 +856,7 @@ def check_binary(entry: dict, base: Path, probe: bool, result: dict) -> dict:
         if (not truncated and not timed_out
                 and rc == probe_spec["expected_exit"]
                 and probe_spec["expect_substring"] in text):
-            result["status"] = "READY"
+            result["status"] = "INSTALLED-VERIFIED"
             result["verification"] = "sha256+size+probe"
         else:
             result["status"] = "PROBE FAILED"
@@ -804,7 +870,7 @@ def check_binary(entry: dict, base: Path, probe: bool, result: dict) -> dict:
         text = clean(out.decode("utf-8", "replace"))
         if (not truncated and not timed_out and rc == 0
                 and version_matches(entry["pinned_version"], text)):
-            result["status"] = "READY"
+            result["status"] = "INSTALLED-VERIFIED"
             result["verification"] = "sha256+size+version-probe"
             result["detected_version"] = entry["pinned_version"]
             return result
@@ -1396,7 +1462,8 @@ def _read_pin_record(pin_file: Path, entry: dict) -> str | None:
 
 
 def check_installed(entry: dict, base: Path, result: dict) -> dict:
-    """Solver/recipe/material/generator READY requires ALL of: a
+    """Solver/recipe/material/generator INSTALLED-VERIFIED
+    requires ALL of: a
     valid pin record, HEAD == pinned commit re-verified now, every
     tracked entry hashing raw to the pinned tree (index stat-cache
     forgery cannot fake this), and a
@@ -1451,7 +1518,7 @@ def check_installed(entry: dict, base: Path, result: dict) -> dict:
     else:
         result["binary_path"] = str(dest)
         result["verification"] = "head+clean-tree"
-    result["status"] = "READY"
+    result["status"] = "INSTALLED-VERIFIED"
     return result
 
 
@@ -1468,23 +1535,52 @@ def check_backend(entry: dict, base: Path, probe: bool = True) -> dict:
         "pinned_version": entry.get("pinned_version"),
         "readiness_gate": entry.get("readiness_gate"),
         "forbidden": entry["forbidden"], "untested": entry["untested"],
+        "installed_verified": False, "executor_ready": False,
+        "executor": ("local" if entry["id"] in EXECUTOR_IDS else
+                     "probe-only" if entry["kind"] == "binary"
+                     else "job-spec-only"),
+        "public_artifact": entry.get("public_artifact"),
     }
     if entry["kind"] == "binary":
-        return check_binary(entry, base, probe, result)
-    return check_installed(entry, base, result)
+        result = check_binary(entry, base, probe, result)
+    else:
+        result = check_installed(entry, base, result)
+    result["installed_verified"] = \
+        result["status"] == "INSTALLED-VERIFIED"
+    # A binary executor is ready only after a successful version/
+    # probe run in this check. Hash+size alone (--no-version-probe,
+    # verification == "sha256+size") proves INSTALLED-VERIFIED, never
+    # EXECUTOR-READY: that mode promises not to execute the binary.
+    # The solver is not a binary; its clone HEAD + clean-tree check
+    # is its verification.
+    probe_ok = (entry["kind"] != "binary"
+                or str(result["verification"]).endswith("probe"))
+    result["executor_ready"] = bool(
+        result["installed_verified"] and result["executor"] == "local"
+        and probe_ok)
+    return result
 
 
 def collect(manifest: dict, manifest_path: Path, probe: bool) -> dict:
     base = manifest_path.resolve().parent
     backends = [check_backend(b, base, probe) for b in manifest["backends"]]
-    ready = sum(1 for b in backends if b["status"] == "READY")
+    installed = sum(1 for b in backends if b["installed_verified"])
+    executor = sum(1 for b in backends if b["executor_ready"])
     return {
         "tool": "5t3d", "tool_version": VERSION,
-        "ready": ready, "total": len(backends),
-        "all_ready": ready == len(backends),
+        # "ready" is the executor-ready count: the only count an
+        # agent may quote as READY. installed_verified is separate.
+        "ready": executor, "executor_ready": executor,
+        "installed_verified": installed, "total": len(backends),
+        "all_ready": executor == len(backends),
+        "all_installed_verified": installed == len(backends),
         "class": "tested once, scoped dummy; not production/commercial clearance",
-        "warning": (f"{ready}/{len(backends)} READY within each tested "
-                    "scope only. GPL backends optional/external, "
+        "warning": (f"{executor}/{len(backends)} EXECUTOR-READY, "
+                    f"{installed}/{len(backends)} INSTALLED-VERIFIED, "
+                    "within each tested scope only. Only Bob, Sculta, "
+                    "and the blender-anything solver execute through "
+                    "this CLI; the rest are probe-only or job-spec "
+                    "only. GPL backends optional/external, "
                     "PartCrafter commercial HOLD, Infinigen output "
                     "license unclear (internal only), GNM/3D New Era "
                     "conditional (3D New Era residual: query-token "
@@ -1494,11 +1590,15 @@ def collect(manifest: dict, manifest_path: Path, probe: bool) -> dict:
 
 
 def print_status(report: dict) -> None:
-    print(f"5T3D {VERSION} - {report['ready']}/{report['total']} READY "
-          f"(within tested scope only)")
+    print(f"5T3D {VERSION} - {report['executor_ready']}/"
+          f"{report['total']} EXECUTOR-READY, "
+          f"{report['installed_verified']}/{report['total']} "
+          f"INSTALLED-VERIFIED (within tested scope only)")
     for b in report["backends"]:
-        print(f"  {b['status']:<14} {b['name']} [{b['tier']}] "
-              f"{clean(b['license'])}")
+        tag = ("EXECUTOR-READY" if b["executor_ready"] else
+               b["executor"])
+        print(f"  {b['status']:<20} {b['name']} [{b['tier']}] "
+              f"({tag}) {clean(b['license'])}")
         print(f"                 scope: {clean(b['scope'])}")
         for w in b["warnings"]:
             print(f"                 ! {clean(w)}")
@@ -1517,6 +1617,18 @@ def print_backends(manifest: dict) -> None:
             print(f"  upstream: {clean(b['upstream'])}")
         else:
             print("  upstream: not recorded; supply --source to install.py")
+        if b.get("public_artifact"):
+            art = b["public_artifact"]
+            print(f"  install : public upstream artifact "
+                  f"({clean(art['platform'])}): {clean(art['url'])}")
+            if art.get("archive_member"):
+                print(f"            archive member "
+                      f"{clean(art['archive_member'])}, archive sha256 "
+                      f"{clean(art['archive_sha256'][:12])}...")
+        executor = ("local" if b["id"] in EXECUTOR_IDS else
+                    "probe-only" if b["kind"] == "binary"
+                    else "none (catalog/job-spec only)")
+        print(f"  executor: {executor}")
         for f in b["forbidden"]:
             print(f"  forbidden: {clean(f)}")
         for u in b["untested"]:
@@ -1527,7 +1639,10 @@ def job_spec(entry: dict, base: Path, runs: list[str]) -> dict:
     checked = check_backend(entry, base, probe=False)
     return {
         "tool": "5t3d", "command": entry["id"], "backend": entry["id"],
-        "status": checked["status"], "tier": entry["tier"],
+        "status": checked["status"],
+        "installed_verified": checked["installed_verified"],
+        "executor_ready": False, "executor": "job-spec-only",
+        "tier": entry["tier"],
         "license": entry["license"], "scope": entry["scope"],
         "runs": runs, "proven_runs": entry["proven_runs"],
         "pinned_commit": entry.get("pinned_commit"),
@@ -1561,7 +1676,880 @@ def cmd_job(args, manifest: dict, manifest_path: Path, backend_id: str) -> int:
         for u in entry["untested"]:
             print(f"  untested : {clean(u)}")
         print(f"  {report['execution']}; modal_sent=false")
-    return 0 if report["status"] == "READY" else 1
+        print("  executor_ready=false: exit 1, nothing was executed")
+    # Job spec only: never executor-ready through this CLI, so the
+    # exit code stays 1 even when the clone is INSTALLED-VERIFIED.
+    return 1
+
+
+MAX_SCENE_BYTES = 1024 * 1024
+MAX_OUTPUT_BYTES = 256 * 1024 * 1024
+_GLB_MAGIC = b"glTF"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _final_problem(out: Path, name: str, force: bool) -> str | None:
+    """Pre-flight one final output target (no write yet).
+
+    A symlink target is always rejected. Without --force any
+    existing target is rejected. With --force only a regular file
+    may be replaced: a directory/FIFO/device target is rejected
+    here, before any sibling output is touched, so a Bob rerun
+    whose scene.png is a directory cannot half-replace scene.glb.
+    """
+    if not out.is_dir():
+        return None
+    try:
+        st = os.lstat(out / name)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return f"{name} cannot be inspected; rejected"
+    if stat.S_ISLNK(st.st_mode):
+        return (f"{name} symlink rejected "
+                "(refusing to write through a symlink)")
+    if not force:
+        return f"{name} exists (use --force)"
+    if not stat.S_ISREG(st.st_mode):
+        return (f"{name} exists and is not a regular file; "
+                "refusing --force replacement")
+    return None
+
+
+def _staged_problem(stage_fd: int, name: str, magic: bytes | None,
+                    max_bytes: int, min_bytes: int = 1) -> str | None:
+    """Validate a staged output through a no-follow fd.
+
+    The backend wrote into a private (0700) staging directory; a
+    symlink swapped in there is never followed, and a FIFO/device
+    cannot hang or pass the regular-file check.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=stage_fd)
+    except OSError:
+        return f"{name} was not produced as a regular file"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return f"{name} was not produced as a regular file"
+        if st.st_size < min_bytes or st.st_size > max_bytes:
+            return (f"{name} size {st.st_size} outside "
+                    f"{min_bytes}..{max_bytes}")
+        if magic is not None:
+            head = os.read(fd, len(magic))
+            if head != magic:
+                return f"{name} has wrong magic (not a valid output)"
+        return None
+    except OSError:
+        return f"{name} vanished while checking"
+    finally:
+        os.close(fd)
+
+
+def _staged_record(stage_fd: int, name: str) -> dict:
+    """Size + SHA-256 of a staged output, read no-follow."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, dir_fd=stage_fd)
+    try:
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+        return {"bytes": size, "sha256": digest.hexdigest()}
+    finally:
+        os.close(fd)
+
+
+_INSTALL_LOCK_TIMEOUT = 5.0
+_RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
+# renameat2 syscall numbers per arch (Linux); unknown arch or a
+# libc without the wrapper and no number here = unavailable, and
+# --force replacement of an existing final fails closed.
+_RENAMEAT2_SYSCALL = {"x86_64": 316, "amd64": 316, "i386": 353,
+                      "i686": 353, "aarch64": 276, "arm64": 276,
+                      "armv7l": 382, "riscv64": 276, "s390x": 347,
+                      "ppc64le": 357, "ppc64": 357,
+                      "loongarch64": 276}
+_libc = None
+
+
+def _renameat2(src_dir_fd: int, src: str, dst_dir_fd: int,
+               dst: str, flags: int) -> None:
+    """renameat2(2) via libc wrapper or raw syscall; OSError out."""
+    global _libc
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(_libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(src_dir_fd, os.fsencode(src), dst_dir_fd,
+                os.fsencode(dst), flags)
+    else:
+        nr = _RENAMEAT2_SYSCALL.get(platform.machine())
+        if nr is None or not sys.platform.startswith("linux"):
+            raise OSError(38, "renameat2 unavailable on this "
+                          "platform", src)  # ENOSYS
+        _libc.syscall.restype = ctypes.c_long
+        rc = _libc.syscall(nr, src_dir_fd, os.fsencode(src),
+                           dst_dir_fd, os.fsencode(dst), flags)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), src)
+
+
+def _renameat2_available() -> bool:
+    """Heuristic only; a runtime ENOSYS still fails closed."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return False
+    return (getattr(libc, "renameat2", None) is not None
+            or platform.machine() in _RENAMEAT2_SYSCALL)
+
+
+def _exchange(stage_fd: int, out_fd: int, name: str) -> None:
+    """Atomically swap staged ``name`` with final ``name``."""
+    _renameat2(stage_fd, name, out_fd, name, _RENAME_EXCHANGE)
+
+
+def _preserve_unique(out_fd: int, stage_fd: int, stage_name: str,
+                     final_name: str) -> str | None:
+    """Preserve a staged inode beside the finals, collision-free.
+
+    The destination name carries 64 random bits and is created
+    no-replace (hard link, or renameat2 NOREPLACE for a directory /
+    symlink / hardlink-denied file), retrying on collision, so an
+    existing ``.5t3d-backup-*`` file is never clobbered and the
+    preserved inode is never the one cleanup deletes. Returns the
+    preserved name, or None when preservation itself failed (the
+    caller then keeps the staging directory instead of deleting
+    the only copy)."""
+    for _ in range(100):
+        cand = (f".5t3d-backup-{final_name}-"
+                f"{secrets.token_hex(8)}")
+        try:
+            os.link(stage_name, cand, src_dir_fd=stage_fd,
+                    dst_dir_fd=out_fd, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError:
+            try:
+                _renameat2(stage_fd, stage_name, out_fd, cand,
+                           _RENAME_NOREPLACE)
+                return cand
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+        try:
+            os.unlink(stage_name, dir_fd=stage_fd)
+        except OSError:
+            pass  # preserved link exists; stage copy is a duplicate
+        return cand
+    return None
+
+
+def _mark_stage_keep(stage_fd: int) -> bool:
+    """Tell caller cleanup: staging holds the only copy, keep it.
+
+    Returns True only when a ``.5t3d-keep`` entry remains in the
+    staging directory afterwards (cleanup checks it no-follow, so
+    any entry type keeps the stage). A pre-existing symlink or
+    other non-regular entry -- planted by a backend/scene script
+    or left over -- is unlinked itself (never followed) and
+    replaced with a regular marker; if that unlink fails the
+    entry remains, so cleanup still keeps the stage and True is
+    honest. False (e.g. ENOSPC creating the marker, no entry
+    remains) is NOT swallowed: the caller must keep the stage by
+    the explicit keep flag returned from _install_staged and
+    disclose the marker failure in its message."""
+    for _ in range(2):
+        try:
+            fd = os.open(".5t3d-keep", os.O_WRONLY | os.O_CREAT
+                         | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                         0o600, dir_fd=stage_fd)
+        except FileExistsError:
+            try:
+                st = os.stat(".5t3d-keep", dir_fd=stage_fd,
+                             follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # raced away; retry creating it
+            except OSError:
+                return True  # entry exists; cleanup fail-closed
+            if stat.S_ISREG(st.st_mode):
+                return True
+            try:
+                os.unlink(".5t3d-keep", dir_fd=stage_fd)
+            except OSError:
+                return True  # entry remains; cleanup keeps stage
+            continue
+        except OSError:
+            break
+        os.close(fd)
+        return True
+    try:
+        os.stat(".5t3d-keep", dir_fd=stage_fd,
+                follow_symlinks=False)
+    except OSError:
+        return False
+    return True
+
+
+def _cleanup_stage(stage: Path, keep: bool = False) -> None:
+    """Delete staging unless it holds the only copy of something.
+
+    ``keep`` is the explicit flag from _install_staged's failure
+    tuple and is authoritative even when the keep-marker could
+    not be created (ENOSPC). The marker check is no-follow
+    (lstat): a dangling ``.5t3d-keep`` symlink counts as keep,
+    where Path.exists() would follow it, see nothing, and delete
+    the only copy. Any lstat error other than ENOENT also keeps
+    the stage (fail-closed)."""
+    if keep:
+        return
+    try:
+        os.lstat(stage / ".5t3d-keep")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return  # cannot prove no marker; never delete blind
+    else:
+        return  # marker entry present (any type); keep stage
+    shutil.rmtree(stage, ignore_errors=True)
+
+
+class _InstallRace(Exception):
+    """A concurrent writer swapped a final mid-install."""
+
+    def __init__(self, name: str, notes: list[str]):
+        super().__init__(name)
+        self.name = name
+        self.notes = notes
+
+
+def _install_staged(out: Path, stage: Path, names: list[str],
+                    force: bool) -> tuple[str, int, bool] | None:
+    """Install staged outputs into ``out`` as one set.
+
+    Scope of the guarantee, stated plainly: cooperating 5T3D
+    processes serialize on an flock held on the output-directory
+    fd for the whole install (no lock file is left behind), and
+    within that lock -- plus the no-replace hard links used for
+    new finals -- an install failure rolls the set back
+    all-or-nothing while this process is alive. It is NOT
+    crash-atomic: a process killed (or power lost) after the
+    first of several links/exchanges leaves a partial set (some
+    finals new, some old) and possibly a leftover
+    ``.5t3d-stage-*`` directory in ``--out``; there is no journal
+    or automatic recovery. Manual recovery: inspect the finals
+    plus any ``.5t3d-stage-*`` / ``.5t3d-backup-*`` entries beside
+    them, decide which set you want, then re-run with ``--force``.
+    Against a non-cooperating concurrent writer (one that ignores
+    the lock and renames finals directly) no POSIX primitive
+    gives a compare-and-swap on a name, so --force replacement
+    uses renameat2 RENAME_EXCHANGE: the staged file and the final
+    swap atomically, then the swapped-out inode is
+    identity-checked against the verified previous output. A
+    raced inode is never discarded: it is swapped back, or
+    preserved beside the final under a unique
+    ``.5t3d-backup-<name>-<random>`` name. Before success is
+    claimed -- and before any previous output is dropped -- every
+    final is re-checked to still hold its staged inode, and
+    again after the drop; a writer that replaced a final in
+    between is rejected with a nonzero exit (rollback while the
+    previous outputs still exist), never reported as success
+    with the staged hash. The identity re-check proves the final
+    name still holds the staged inode; it does not detect a
+    writer mutating that file's contents in place (same inode,
+    opened through the final name), before or after the check --
+    the reported staged hash may then not match the final bytes.
+    A writer acting after that last check is likewise
+    indistinguishable from one overwriting the output after
+    this process exits. Rollback after a mid-set failure is
+    therefore best-effort under writer races, and the failure
+    message says exactly what was restored, what was preserved
+    beside the final, and/or what was kept in the staging
+    directory (all that apply in a mixed rollback).
+    Where renameat2 is unavailable, replacing an existing final
+    with --force is refused fail-closed (nothing replaced) rather
+    than falling back to a racy rename; new finals still install
+    by atomic no-replace link. Returns (message, exit_code,
+    keep_stage) on failure, None on success; the caller MUST pass
+    keep_stage to _cleanup_stage, because the keep-marker alone
+    can fail to be created (ENOSPC) while staging holds the only
+    copy."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) \
+        | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        out_fd = os.open(out, dir_flags)
+        try:
+            stage_fd = os.open(stage, dir_flags)
+        except OSError:
+            os.close(out_fd)
+            raise
+    except OSError as exc:
+        return f"cannot open output directory: {clean(exc)}", 2, False
+    try:
+        if fcntl is None:
+            return ("output install refused: flock unavailable on "
+                    "this platform (fail-closed, nothing "
+                    "replaced)"), 2, False
+        deadline = time.monotonic() + _INSTALL_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(out_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return ("output directory is locked by another "
+                            "5T3D install; nothing replaced"), 2, False
+                time.sleep(0.02)
+            except OSError as exc:
+                return (f"cannot lock output directory "
+                        f"({clean(exc)}); nothing replaced"), 2, False
+        try:
+            return _install_locked(out, out_fd, stage, stage_fd,
+                                   names, force)
+        finally:
+            try:
+                fcntl.flock(out_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(stage_fd)
+        os.close(out_fd)
+
+
+def _install_locked(out: Path, out_fd: int, stage: Path,
+                    stage_fd: int, names: list[str],
+                    force: bool) -> tuple[str, int, bool] | None:
+    existing: dict[str, tuple[int, int]] = {}
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=out_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"{name} cannot be inspected; rejected", 2, False
+        if stat.S_ISLNK(st.st_mode):
+            return (f"{name} symlink rejected (refusing to "
+                    "write through a symlink)"), 2, False
+        if not force:
+            return f"{name} exists (use --force)", 2, False
+        if not stat.S_ISREG(st.st_mode):
+            return (f"{name} exists and is not a regular file; "
+                    "refusing --force replacement"), 2, False
+        existing[name] = (st.st_dev, st.st_ino)
+    staged: dict[str, tuple[int, int]] = {}
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=stage_fd,
+                         follow_symlinks=False)
+        except OSError:
+            return (f"{name} was not produced as a regular file; "
+                    "nothing replaced"), 1, False
+        if not stat.S_ISREG(st.st_mode):
+            return (f"{name} was not produced as a regular file; "
+                    "nothing replaced"), 1, False
+        staged[name] = (st.st_dev, st.st_ino)
+    if existing and not _renameat2_available():
+        return ("renameat2 unavailable on this platform; --force "
+                "replacement refused fail-closed, nothing "
+                "replaced"), 2, False
+
+    swapped: list[str] = []   # final holds new, stage holds old
+    linked: list[str] = []    # final holds new, no previous final
+
+    def ident(dir_fd: int, name: str):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return (st.st_dev, st.st_ino), st
+
+    # Staging holds the only copy of something that must survive
+    # cleanup. The explicit keep flag returned to the caller is
+    # authoritative; the .5t3d-keep marker is a second signal and
+    # its creation can itself fail (ENOSPC), which is disclosed in
+    # the message instead of being swallowed behind a kept claim.
+    keep_state = {"keep": False, "marker_ok": True}
+
+    def request_keep() -> None:
+        keep_state["keep"] = True
+        if not _mark_stage_keep(stage_fd):
+            keep_state["marker_ok"] = False
+
+    def kept_note(what: str) -> str:
+        note = (f"{what} kept in staging directory {stage} "
+                "(not deleted")
+        if not keep_state["marker_ok"]:
+            note += ("; keep-marker could not be created, cleanup "
+                     "is told explicitly to keep it")
+        return note + ")"
+
+    def rollback(head: str, code: int,
+                 extra_notes: list[str]) -> tuple[str, int, bool]:
+        notes = list(extra_notes)
+        preserved_old: list[str] = []
+        restored: list[str] = []
+        kept_items: list[str] = []
+        for name in reversed(linked):
+            try:
+                cur, _ = ident(out_fd, name)
+                if cur == staged[name]:
+                    os.unlink(name, dir_fd=out_fd)
+                else:
+                    notes.append(
+                        f"{name} is now owned by a concurrent "
+                        "writer and was left untouched")
+            except FileNotFoundError:
+                pass
+            except OSError:
+                notes.append(f"could not remove installed {name}")
+        for name in reversed(swapped):
+            try:
+                _exchange(stage_fd, out_fd, name)
+            except OSError:
+                cand = _preserve_unique(out_fd, stage_fd, name,
+                                        name)
+                if cand is not None:
+                    preserved_old.append(cand)
+                else:
+                    request_keep()
+                    kept_items.append(
+                        f"previous output for {name}")
+                continue
+            # The exchange should have put the previous output
+            # back at the final name and our staged file (or a
+            # writer file that raced in before the exchange)
+            # into staging. Checking staging alone does not prove
+            # "restored": a writer can replace the final right
+            # after the exchange, leaving staging untouched while
+            # the previous output leaves the final name. Verify
+            # the final still holds the verified previous inode
+            # before this name may be claimed restored; the
+            # re-check of every restored name before the message
+            # is composed below covers a writer acting later,
+            # during the rest of the rollback.
+            try:
+                cur, _ = ident(stage_fd, name)
+            except OSError:
+                notes.append(f"could not verify rollback of {name}")
+                continue
+            try:
+                final, fst = ident(out_fd, name)
+            except OSError:
+                final, fst = None, None
+            if final == existing[name] and fst is not None \
+                    and stat.S_ISREG(fst.st_mode):
+                restored.append(name)
+            else:
+                notes.append(
+                    f"{name} changed after rollback (concurrent "
+                    f"writer); previous output for {name} is no "
+                    "longer at the final name, not restored "
+                    "in place")
+            if cur != staged[name]:
+                cand = _preserve_unique(out_fd, stage_fd, name,
+                                        name)
+                if cand is not None:
+                    notes.append(
+                        f"concurrent-writer file for {name} "
+                        f"preserved as {cand}")
+                else:
+                    request_keep()
+                    kept_items.append(
+                        f"concurrent-writer file for {name}")
+        # Re-check every restored final before claiming it: a
+        # writer may have replaced an already-restored final
+        # while the remaining outputs were still rolling back
+        # (the per-exchange check above cannot see that). A
+        # mismatch drops the name from the restored claim and
+        # names the writer replacement instead; the writer file
+        # is left untouched. A writer acting after this last
+        # check is the stated POSIX residual, indistinguishable
+        # from overwriting the output after this process exits.
+        verified_restored: list[str] = []
+        for name in restored:
+            try:
+                final, fst = ident(out_fd, name)
+            except OSError:
+                final, fst = None, None
+            if final == existing[name] and fst is not None \
+                    and stat.S_ISREG(fst.st_mode):
+                verified_restored.append(name)
+            else:
+                notes.append(
+                    f"{name} changed after rollback (concurrent "
+                    f"writer); previous output for {name} is no "
+                    "longer at the final name, not restored "
+                    "in place")
+        restored = verified_restored
+        # Combine every state that applies: a mixed rollback can
+        # restore one output, preserve another beside the final,
+        # and keep a third (the sole copy) in staging. An elif
+        # chain here would drop the kept staging directory from
+        # the message exactly when the user most needs its name.
+        parts: list[str] = []
+        if restored:
+            if len(restored) == len(swapped):
+                parts.append("previous outputs restored")
+            else:
+                parts.append("previous output restored in place "
+                             "for " + ", ".join(restored))
+        if preserved_old:
+            parts.append("previous output preserved beside the "
+                         "final as " + ", ".join(preserved_old)
+                         + " (not restored in place)")
+        if kept_items:
+            parts.append(kept_note(", ".join(kept_items)))
+        if parts:
+            state = "; ".join(parts)
+        elif swapped:
+            state = ("rollback of previous outputs could not "
+                     "be verified")
+        else:
+            state = "no previous output was replaced"
+        tail = ("; " + "; ".join(notes)) if notes else ""
+        return (f"{head}; {state}{tail}; nothing claimed "
+                "(rollback is best-effort against a "
+                "non-cooperating concurrent writer)"), code, \
+            keep_state["keep"]
+
+    try:
+        for name in names:
+            if name not in existing:
+                os.link(name, name, src_dir_fd=stage_fd,
+                        dst_dir_fd=out_fd, follow_symlinks=False)
+                linked.append(name)
+                continue
+            # Re-validate immediately before the swap; the swap
+            # itself is atomic and the swapped-out inode is
+            # checked below, so a writer racing this window is
+            # detected, never silently discarded.
+            try:
+                cur, st = ident(out_fd, name)
+            except OSError:
+                raise _InstallRace(name, [])
+            if cur != existing[name] or not stat.S_ISREG(st.st_mode):
+                raise _InstallRace(name, [])
+            _exchange(stage_fd, out_fd, name)
+            try:
+                cur, st = ident(stage_fd, name)
+            except OSError:
+                cur, st = None, None
+            if cur != existing[name] or st is None \
+                    or not stat.S_ISREG(st.st_mode):
+                # A raced inode was swapped into staging and our
+                # new file sits at the final name. Swap back so
+                # the raced file returns to its name; verify our
+                # staged inode came back, else preserve whatever
+                # raced in second.
+                notes: list[str] = []
+                try:
+                    _exchange(stage_fd, out_fd, name)
+                except OSError:
+                    cand = _preserve_unique(out_fd, stage_fd,
+                                            name, name)
+                    if cand is not None:
+                        notes.append(
+                            f"concurrent-writer file for {name} "
+                            f"preserved as {cand}")
+                    else:
+                        request_keep()
+                        notes.append(kept_note(
+                            f"concurrent-writer file for {name}"))
+                    try:
+                        cur2, _ = ident(out_fd, name)
+                        if cur2 == staged[name]:
+                            os.unlink(name, dir_fd=out_fd)
+                    except OSError:
+                        pass
+                    raise _InstallRace(name, notes)
+                try:
+                    cur2, _ = ident(stage_fd, name)
+                except OSError:
+                    cur2 = None
+                if cur2 != staged[name]:
+                    cand = _preserve_unique(out_fd, stage_fd,
+                                            name, name)
+                    if cand is not None:
+                        notes.append(
+                            f"second concurrent-writer file for "
+                            f"{name} preserved as {cand}")
+                    else:
+                        request_keep()
+                        notes.append(kept_note(
+                            f"second concurrent-writer file for "
+                            f"{name}"))
+                raise _InstallRace(name, notes)
+            swapped.append(name)
+    except _InstallRace as race:
+        return rollback(
+            f"{race.name} changed during install (concurrent "
+            "writer); rejected", 2, race.notes)
+    except OSError as exc:
+        if exc.errno == 38 and existing and not swapped:  # ENOSYS
+            return rollback(
+                "renameat2 unavailable at runtime; --force "
+                "replacement refused fail-closed", 2, [])
+        return rollback(f"output install failed ({clean(exc)})",
+                        1, [])
+    # Success path, but success is not claimed yet: a
+    # non-cooperating writer may have replaced a final after its
+    # exchange/link and identity check. Re-check every final
+    # still holds its staged inode BEFORE dropping any previous
+    # output; on mismatch roll back (previous outputs restored,
+    # or preserved/kept, writer file preserved or left) and fail
+    # nonzero instead of reporting success and the staged hash
+    # for a final that now holds the writer's file.
+    def final_mismatch() -> str | None:
+        for name in names:
+            if name not in linked and name not in swapped:
+                continue
+            try:
+                cur, st = ident(out_fd, name)
+            except OSError:
+                return name
+            if cur != staged[name] \
+                    or not stat.S_ISREG(st.st_mode):
+                return name
+        return None
+
+    bad = final_mismatch()
+    if bad is not None:
+        return rollback(
+            f"{bad} changed after install (concurrent writer); "
+            "rejected", 2, [])
+    # Drop the verified previous outputs from staging. Identity
+    # is re-checked first; anything else that raced into staging
+    # is preserved beside the finals, never unlinked.
+    notes = []
+    kept_in_stage = False
+    for name in swapped:
+        try:
+            cur, _ = ident(stage_fd, name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            cur = None
+        if cur == existing[name]:
+            try:
+                os.unlink(name, dir_fd=stage_fd)
+            except OSError:
+                pass  # duplicate in private staging; cleanup's job
+        else:
+            cand = _preserve_unique(out_fd, stage_fd, name, name)
+            if cand is not None:
+                notes.append(f"concurrent-writer file for {name} "
+                             f"preserved as {cand}")
+            else:
+                request_keep()
+                kept_in_stage = True
+                notes.append(kept_note(
+                    f"concurrent-writer file for {name}"))
+    # Last check before claiming success: a writer that swapped
+    # a final while previous outputs were being dropped must
+    # still not receive a success claim. Previous outputs are
+    # already dropped at this point and are not restored; the
+    # message says so instead of pretending otherwise.
+    bad = final_mismatch()
+    if bad is not None:
+        tail = ("; " + "; ".join(notes)) if notes else ""
+        return (f"{bad} changed after install (concurrent "
+                "writer); rejected at final verification; the "
+                "set at the final names is not the staged set, "
+                "previous outputs are not restored (dropped "
+                f"after the first final check){tail}; nothing "
+                "claimed"), 2, keep_state["keep"]
+    if notes:
+        return ("outputs installed, but " + "; ".join(notes)
+                + "; nothing claimed beyond the installed "
+                "set"), 1, keep_state["keep"]
+    return None
+
+
+def cmd_scene(args, manifest: dict, manifest_path: Path,
+              backend_id: str) -> int:
+    """Local executor for Bob (GLB + PNG) and Sculta (GLB).
+
+    The binary must be INSTALLED-VERIFIED first (size + SHA-256 pin
+    + version probe, fail-closed). The scene script is code: run
+    only scripts you trust. Sculta runs with --strict --no-fs;
+    Bob has no proven no-fs flag here, so a Bob script's load()
+    paths are the script author's responsibility. Execution uses
+    the same isolation as probes (minimal env, private temp
+    cwd/HOME, closed stdin, process-group kill, capped output);
+    self-contained scripts are the tested scope, external asset
+    loads are untested. The backend writes into a private (0700)
+    staging directory inside --out, never at a final path; staged
+    outputs are magic-checked through no-follow fds and installed
+    as one set under a per-output-directory flock (no-replace link
+    for new finals; --force swaps via renameat2 RENAME_EXCHANGE
+    with identity-checked rollback/preservation). Within the lock
+    an install failure rolls back all-or-nothing while this
+    process is alive, including when one target (e.g. scene.png)
+    is a directory; it is not crash-atomic (a killed process can
+    leave a partial set plus a .5t3d-stage-* directory -- inspect
+    and re-run with --force). Against a non-cooperating
+    concurrent writer rollback is best-effort, finals are
+    re-checked before success is claimed, and the error message
+    states what was restored or preserved -- see _install_staged
+    for the exact scope."""
+    base = manifest_path.resolve().parent
+    entry = next(b for b in manifest["backends"] if b["id"] == backend_id)
+    script = Path(args.input).expanduser()
+    out = Path(args.out).expanduser()
+    if script.is_symlink() or not script.is_file():
+        print(f"ERROR: scene script not found or is a symlink: "
+              f"{clean(script)}", file=sys.stderr)
+        return 2
+    try:
+        script_size = script.stat().st_size
+    except OSError:
+        print("ERROR: scene script vanished", file=sys.stderr)
+        return 2
+    if script_size == 0 or script_size > MAX_SCENE_BYTES:
+        print(f"ERROR: scene script size {script_size} outside "
+              f"1..{MAX_SCENE_BYTES}", file=sys.stderr)
+        return 2
+    if backend_id == "bob":
+        for name, value, lo, hi in (("--width", args.width, 16, 4096),
+                                    ("--height", args.height, 16, 4096),
+                                    ("--spp", args.spp, 1, 1024)):
+            if not lo <= value <= hi:
+                print(f"ERROR: {name} {value} outside {lo}..{hi}",
+                      file=sys.stderr)
+                return 2
+    if out.is_symlink():
+        print("ERROR: --out symlink rejected", file=sys.stderr)
+        return 2
+    finals = {"glb": "scene.glb"}
+    if backend_id == "bob":
+        finals["png"] = "scene.png"
+    # Pre-flight EVERY target before running or replacing anything:
+    # a directory/symlink/existing target aborts the whole set.
+    for target in finals.values():
+        problem = _final_problem(out, target, args.force)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
+    checked = check_backend(entry, base, probe=True)
+    if not checked["installed_verified"]:
+        print(f"ERROR: {backend_id} {checked['status']}: executor "
+              "not run (fail-closed pin). Install it with "
+              "install.py first.", file=sys.stderr)
+        return 1
+    binary = checked["binary_path"]
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"ERROR: cannot create --out: {clean(exc)}",
+              file=sys.stderr)
+        return 2
+    if out.is_symlink():
+        print("ERROR: output path became a symlink; rejected",
+              file=sys.stderr)
+        return 2
+    stage: Path | None = None
+    keep_stage = False
+    try:
+        stage = Path(tempfile.mkdtemp(dir=out, prefix=".5t3d-stage-"))
+        staged = {}
+        for kind, name in finals.items():
+            fd = os.open(stage / name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.close(fd)
+            staged[kind] = stage / name
+        if backend_id == "bob":
+            argv = [binary, "eval", "--scene", "--out",
+                    str(staged["glb"].absolute()), "--render",
+                    str(staged["png"].absolute()), "--size",
+                    f"{args.width}x{args.height}", "--spp",
+                    str(args.spp), str(script.absolute())]
+        else:
+            argv = [binary, "eval", "--scene", "--strict", "--no-fs",
+                    "--out", str(staged["glb"].absolute()),
+                    str(script.absolute())]
+        rc, output, truncated, timed_out = run_isolated(
+            argv, timeout=300, output_cap=262144)
+        if timed_out:
+            print("ERROR: executor timed out after 300s; killed",
+                  file=sys.stderr)
+            return 1
+        if truncated:
+            print("ERROR: executor output exceeded cap; killed",
+                  file=sys.stderr)
+            return 1
+        if rc != 0:
+            tail = clean(output.decode("utf-8", "replace"))[-500:]
+            print(f"ERROR: {backend_id} failed rc={rc}: {tail}",
+                  file=sys.stderr)
+            return 1
+        stage_fd = os.open(stage, os.O_RDONLY
+                           | getattr(os, "O_DIRECTORY", 0)
+                           | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            outputs = {}
+            for kind, magic in (("glb", _GLB_MAGIC),
+                                ("png", _PNG_MAGIC)):
+                if kind not in finals:
+                    continue
+                problem = _staged_problem(
+                    stage_fd, finals[kind], magic, MAX_OUTPUT_BYTES)
+                if problem:
+                    print(f"ERROR: {problem}; nothing claimed",
+                          file=sys.stderr)
+                    return 1
+                fd = os.open(finals[kind],
+                             os.O_RDONLY
+                             | getattr(os, "O_NOFOLLOW", 0),
+                             dir_fd=stage_fd)
+                try:
+                    os.fchmod(fd, 0o644)
+                finally:
+                    os.close(fd)
+                rec = _staged_record(stage_fd, finals[kind])
+                rec["path"] = str(out / finals[kind])
+                outputs[kind] = rec
+        finally:
+            os.close(stage_fd)
+        failure = _install_staged(
+            out, stage, list(finals.values()), args.force)
+        if failure:
+            keep_stage = failure[2]
+            print(f"ERROR: {failure[0]}", file=sys.stderr)
+            return failure[1]
+    except OSError as exc:
+        print(f"ERROR: executor output handling failed: {clean(exc)}",
+              file=sys.stderr)
+        return 1
+    finally:
+        if stage is not None:
+            _cleanup_stage(stage, keep=keep_stage)
+    report = {"tool": "5t3d", "command": backend_id,
+              "backend": backend_id, "installed_verified": True,
+              "executor_ready": True, "modal_sent": False,
+              "outputs": outputs,
+              "note": ("local executor, tested once scoped; scene "
+                       "scripts are code, run only trusted scripts")}
+    if args.json:
+        dump_json(report)
+    else:
+        for kind, rec in outputs.items():
+            print(f"{kind}: {rec['path']} ({rec['bytes']} bytes, "
+                  f"sha256 {rec['sha256'][:12]}...)")
+        print(report["note"] + "; modal_sent=false")
+    return 0
 
 
 def cmd_reconstruct(args, manifest: dict, manifest_path: Path) -> int:
@@ -1573,27 +2561,22 @@ def cmd_reconstruct(args, manifest: dict, manifest_path: Path) -> int:
     if not scene.is_file():
         print(f"ERROR: scene file not found: {clean(scene)}", file=sys.stderr)
         return 2
-    # Output-path validation first (also before READY): symlinks are
-    # rejected, including dangling ones that exists() would miss.
+    # Output-path validation first (also before pin check): symlinks
+    # and non-regular --force targets are rejected for EVERY final
+    # before anything runs or is replaced.
     if out.is_symlink():
         print("ERROR: --out symlink rejected", file=sys.stderr)
         return 2
-    solution = out / "solution.json"
-    modal_job = out / "modal-job.json"
-    for target in (solution, modal_job):
-        if target.is_symlink():
-            print(f"ERROR: {target.name} symlink rejected "
-                  "(refusing to write through a symlink)",
-                  file=sys.stderr)
+    names = ["solution.json"]
+    if args.modal:
+        names.append("modal-job.json")
+    for target in names:
+        problem = _final_problem(out, target, args.force)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
             return 2
-    if solution.exists() and not args.force:
-        print("ERROR: solution.json exists (use --force)", file=sys.stderr)
-        return 2
-    if args.modal and modal_job.exists() and not args.force:
-        print("ERROR: modal-job.json exists (use --force)", file=sys.stderr)
-        return 2
     checked = check_backend(entry, base, probe=False)
-    if checked["status"] != "READY":
+    if not checked["installed_verified"]:
         print(f"ERROR: blender-anything {checked['status']}: solver not "
               "run (fail-closed pin). Install it with install.py first.",
               file=sys.stderr)
@@ -1603,60 +2586,83 @@ def cmd_reconstruct(args, manifest: dict, manifest_path: Path) -> int:
     except OSError as exc:
         print(f"ERROR: cannot create --out: {clean(exc)}", file=sys.stderr)
         return 2
-    if out.is_symlink() or solution.is_symlink() or modal_job.is_symlink():
+    if out.is_symlink():
         print("ERROR: output path became a symlink; rejected",
               file=sys.stderr)
         return 2
     script = expand(entry["solver_script"], base)
+    # The solver writes into a private (0700) staging directory,
+    # never at the final solution.json path: a concurrent writer
+    # to --out cannot swap in a symlink and redirect the write.
     # Same isolation as probes: minimal env (no inherited tokens),
     # private temp cwd/HOME, closed stdin, process-group kill,
     # output capped while reading, timeout caught (exit 1, no
     # traceback). -I: isolated interpreter (no PYTHONPATH/user site).
-    rc, output, truncated, timed_out = run_isolated(
-        [sys.executable, "-I", str(script),
-         str(scene.absolute()), str(solution.absolute())],
-        timeout=600, output_cap=262144,
-        env_extra={"PYTHONDONTWRITEBYTECODE": "1",
-                   "PYTHONNOUSERSITE": "1"})
-    if timed_out:
-        print("ERROR: solver timed out after 600s; killed",
-              file=sys.stderr)
-        return 1
-    if truncated:
-        print("ERROR: solver output exceeded cap; killed",
-              file=sys.stderr)
-        return 1
-    if rc != 0 or solution.is_symlink() or not solution.is_file():
-        tail = clean(output.decode("utf-8", "replace"))[-500:]
-        print(f"ERROR: solver failed rc={rc}: {tail}", file=sys.stderr)
-        return 1
+    stage: Path | None = None
+    keep_stage = False
     try:
-        if solution.stat().st_size > 512 * 1024 * 1024:
-            print("ERROR: solution.json over 512 MiB cap", file=sys.stderr)
-            return 1
-    except OSError:
-        print("ERROR: solution.json vanished", file=sys.stderr)
-        return 1
-    report = {"tool": "5t3d", "command": "reconstruct",
-              "solution": str(solution), "modal_sent": False,
-              "note": ("local solver only; Blender build/render stage "
-                       "is a self-hosted GPU job, not included")}
-    if args.modal:
-        job = {"backend": "blender-anything", "stage": "blender-build-render",
-               "solution": str(solution), "modal_sent": False,
-               "note": "job spec only; no hosted function is included "
-                       "in this repository, nothing was sent"}
-        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        flags |= os.O_TRUNC if args.force else os.O_EXCL
-        try:
-            fd = os.open(modal_job, flags, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(job, indent=2) + "\n")
-        except OSError as exc:
-            print(f"ERROR: cannot write modal-job.json: {clean(exc)}",
+        stage = Path(tempfile.mkdtemp(dir=out, prefix=".5t3d-stage-"))
+        staged_solution = stage / "solution.json"
+        rc, output, truncated, timed_out = run_isolated(
+            [sys.executable, "-I", str(script),
+             str(scene.absolute()), str(staged_solution.absolute())],
+            timeout=600, output_cap=262144,
+            env_extra={"PYTHONDONTWRITEBYTECODE": "1",
+                       "PYTHONNOUSERSITE": "1"})
+        if timed_out:
+            print("ERROR: solver timed out after 600s; killed",
                   file=sys.stderr)
             return 1
-        report["modal_job"] = str(modal_job)
+        if truncated:
+            print("ERROR: solver output exceeded cap; killed",
+                  file=sys.stderr)
+            return 1
+        stage_fd = os.open(stage, os.O_RDONLY
+                           | getattr(os, "O_DIRECTORY", 0)
+                           | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            problem = _staged_problem(
+                stage_fd, "solution.json", None,
+                512 * 1024 * 1024, min_bytes=0)
+        finally:
+            os.close(stage_fd)
+        if rc != 0 or problem:
+            tail = clean(output.decode("utf-8", "replace"))[-500:]
+            detail = problem or f"solver failed rc={rc}: {tail}"
+            print(f"ERROR: {detail}; nothing claimed",
+                  file=sys.stderr)
+            return 1
+        solution = out / "solution.json"
+        report = {"tool": "5t3d", "command": "reconstruct",
+                  "backend": "blender-anything",
+                  "installed_verified": True, "executor_ready": True,
+                  "solution": str(solution), "modal_sent": False,
+                  "note": ("local solver only; Blender build/render stage "
+                           "is a self-hosted GPU job, not included")}
+        if args.modal:
+            job = {"backend": "blender-anything",
+                   "stage": "blender-build-render",
+                   "solution": str(solution), "modal_sent": False,
+                   "note": "job spec only; no hosted function is included "
+                           "in this repository, nothing was sent"}
+            fd = os.open(stage / "modal-job.json",
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(job, indent=2) + "\n")
+            report["modal_job"] = str(out / "modal-job.json")
+        failure = _install_staged(out, stage, names, args.force)
+        if failure:
+            keep_stage = failure[2]
+            print(f"ERROR: {failure[0]}", file=sys.stderr)
+            return failure[1]
+    except OSError as exc:
+        print(f"ERROR: solver output handling failed: {clean(exc)}",
+              file=sys.stderr)
+        return 1
+    finally:
+        if stage is not None:
+            _cleanup_stage(stage, keep=keep_stage)
     if args.json:
         dump_json(report)
     else:
@@ -1775,6 +2781,19 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--force", action="store_true")
     rec.add_argument("--json", action="store_true")
     rec.add_argument("--manifest", dest="manifest_sub", default=None)
+    for bid, help_text in (
+            ("bob", "local Bob executor: scene.pipe -> scene.glb + scene.png"),
+            ("sculta", "local Sculta executor: scene.pipe -> scene.glb")):
+        cmd = sub.add_parser(bid, help=help_text)
+        cmd.add_argument("input")
+        cmd.add_argument("--out", required=True)
+        cmd.add_argument("--force", action="store_true")
+        cmd.add_argument("--json", action="store_true")
+        cmd.add_argument("--manifest", dest="manifest_sub", default=None)
+        if bid == "bob":
+            cmd.add_argument("--width", type=int, default=320)
+            cmd.add_argument("--height", type=int, default=180)
+            cmd.add_argument("--spp", type=int, default=8)
     ev = sub.add_parser("evidence", help="count measured/estimated/guessed labels")
     ev.add_argument("file")
     ev.add_argument("--json", action="store_true")
@@ -1806,6 +2825,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_evidence(args)
     if args.command == "reconstruct":
         return cmd_reconstruct(args, manifest, manifest_path)
+    if args.command in ("bob", "sculta"):
+        return cmd_scene(args, manifest, manifest_path, args.command)
     if args.command == "material":
         return cmd_job(args, manifest, manifest_path, "material-maker")
     if args.command == "infinigen" or args.command in RECIPE_IDS:
@@ -1843,9 +2864,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             print(f"python: {platform.python_version()} ({sys.executable})")
             print(f"RAM available: {report.get('ram_available_mb')} MB")
-            print("clone READY requires pin record + HEAD == pinned "
-                  "commit + clean tree, re-verified now; a pin record "
-                  "alone is never READY and is not proof of origin.")
+            print("INSTALLED-VERIFIED clone requires pin record + "
+                  "HEAD == pinned commit + clean tree, re-verified "
+                  "now; a pin record alone is never verified and is "
+                  "not proof of origin. EXECUTOR-READY additionally "
+                  "requires a local executor in this CLI.")
     return 0 if report["all_ready"] else 1
 
 

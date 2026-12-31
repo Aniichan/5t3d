@@ -25,13 +25,20 @@ route is unavailable — no exploit details — so it can be restored.
   every security-relevant field per backend (kind, tier, license and
   license note, scope, forbidden, untested, proven_runs, readiness gate,
   upstream, pinned commit/version, pinned SHA-256 and size,
-  binary_candidates, solver_script, env_vars, version_args, probe).
-  Editing the manifest to widen scope, swap a hash/binary/solver/upstream,
+  binary_candidates, solver_script, env_vars, version_args, probe,
+  public artifact URL/archive pin).
+  Editing the manifest to widen scope, swap a hash/binary/solver/upstream/artifact,
   drop a forbidden entry, or invent a proven run is rejected (exit 2).
   A pin proves integrity against that manifest, not provenance.
+- INSTALLED-VERIFIED means the pin verifies; EXECUTOR-READY
+  additionally means this CLI executes the backend locally (Bob,
+  Sculta, blender-anything solver only). Job-spec and probe-only
+  backends are never executor-ready here, and their commands exit 1.
 - Never run probing `status`/`doctor` against an untrusted manifest; use
   `backends` (no execution) or `--no-version-probe` (no backend
-  execution; git HEAD re-verification still runs).
+  execution; git HEAD re-verification still runs). Hash-only
+  (`--no-version-probe`) verification never makes a binary
+  EXECUTOR-READY; that requires a successful probe in the same check.
 
 ## Execution
 
@@ -44,7 +51,64 @@ route is unavailable — no exploit details — so it can be restored.
   timeout, isolated interpreter (`python -I`). Its script hash is
   verified first, and sibling modules are covered by the clone
   HEAD + clean-tree check below.
-- Clone backends (recipe/material/generator/solver) are READY only when
+- The Bob/Sculta scene executors run only after the binary is
+  INSTALLED-VERIFIED (size + SHA-256 pin + version probe) under the
+  same isolation. Scene scripts are code: run only trusted scripts.
+  Sculta is invoked with `--strict --no-fs`; Bob has no proven
+  no-fs flag here, so a Bob script's `load()` paths can read what
+  the invoking user can read — that is the script author's
+  responsibility, disclosed in README/AGENTS. Outputs are written
+  into a private (0700) staging directory inside `--out`, never at
+  a final path; staged files are magic-checked (GLB/PNG) through
+  no-follow fds and installed as one set under an flock held on
+  the output-directory fd (cooperating 5T3D processes serialize;
+  no lock file is left behind). New finals install by atomic
+  no-replace hard link. `--force` replacement of an existing final
+  swaps staged and final atomically with renameat2
+  `RENAME_EXCHANGE` and identity-checks the swapped-out inode
+  against the verified previous output; where renameat2 is
+  unavailable that replacement is refused fail-closed rather than
+  falling back to a racy rename. Within the lock an install
+  failure rolls back all-or-nothing while the process is alive;
+  it is not crash-atomic — a process killed (or power lost)
+  after the first of several links/exchanges leaves a partial
+  set and possibly a leftover `.5t3d-stage-*` directory in
+  `--out`, with no journal or automatic recovery. Manual
+  recovery: inspect the finals plus any `.5t3d-stage-*` /
+  `.5t3d-backup-*` entries beside them, decide which set you
+  want, then re-run with `--force`. Against a non-cooperating
+  concurrent writer (one ignoring the lock and renaming finals
+  directly) rollback is best-effort, not a guarantee: a raced
+  inode is swapped back or preserved beside the final under a
+  unique `.5t3d-backup-<name>-<random>` name (never clobbering
+  an existing backup, never deleted by staging cleanup). Before
+  success is claimed — and before any previous output is
+  dropped — every final is re-checked to still hold its staged
+  inode, and again after the drop; a final replaced by a writer
+  in between is rejected nonzero (rolled back while previous
+  outputs still exist), never reported as success with the
+  staged hash. That identity re-check proves the final name
+  still holds the staged inode; it does not detect a writer
+  mutating the file's contents in place (same inode, opened
+  through the final name), before or after the check — the
+  reported staged hash may then not match the final bytes. A
+  writer acting after that last check is likewise
+  indistinguishable from one overwriting the output after exit.
+  If preservation itself fails, the staging directory is kept
+  and named in the error: cleanup is told explicitly to keep it
+  (the `.5t3d-keep` marker is a second signal, checked no-follow
+  so even a dangling marker symlink keeps the stage; if marker
+  creation itself fails, e.g. ENOSPC, the error discloses that
+  instead of claiming the marker protects it). The failure
+  message states what was restored, preserved, and/or kept
+  (all that apply in a mixed rollback). Symlink scripts/outputs,
+  non-regular `--force` targets (e.g. a directory named
+  `scene.png`), and overwrites without `--force` are rejected
+  before anything is replaced. The solver's `solution.json`
+  (and `--modal` job spec) uses the same staging + locked
+  no-follow/no-replace install.
+- Clone backends (recipe/material/generator/solver) are
+  INSTALLED-VERIFIED only when
   the pin record is valid **and** `HEAD` equals the pinned commit
   **and** the working tree has no tracked modification and no
   untracked or ignored **file** other than the pin record
@@ -54,7 +118,7 @@ route is unavailable — no exploit details — so it can be restored.
   clone: empty untracked directories are not reported by
   `git status` and are not detected, and parts of `.git/` are not
   inventoried (both disclosed under Residuals). A forged
-  `.5t3d-pin.json` alone is never READY. Index flags cannot hide a
+  `.5t3d-pin.json` alone is never INSTALLED-VERIFIED. Index flags cannot hide a
   modification: every tracked path must carry the normal `H` tag in
   `git ls-files -v` (assume-unchanged lowercase tags and
   skip-worktree `S` count as dirty), the index entries
@@ -64,7 +128,7 @@ route is unavailable — no exploit details — so it can be restored.
   for regular files, target bytes for tracked symlinks. A forged
   index stat cache (stat fields patched to a same-size modified
   file, trailer recomputed) makes `git status`/`diff` report clean
-  but cannot fake the raw hash, so it reads not READY. No
+  but cannot fake the raw hash, so it reads not INSTALLED-VERIFIED. No
   text/eol conversion and no clean/smudge filter is applied or
   trusted during this hashing (`git hash-object --path` is
   deliberately not used: it would run the very normalization being
@@ -74,7 +138,7 @@ route is unavailable — no exploit details — so it can be restored.
   cannot see. Missing, type-changed, or parent-symlinked tracked
   paths are dirty. Verification is capped (100,000 tracked
   entries, 2 GB per file, 8 GB total, 16 MiB tree listing, 300 s
-  hashing deadline); over a cap fails closed as not READY, never
+  hashing deadline); over a cap fails closed as not INSTALLED-VERIFIED, never
   as probably-clean. Replace refs are disabled
   (`GIT_NO_REPLACE_OBJECTS=1`) so HEAD's tree cannot be swapped
   under a clean status. `.git` must be a real directory. Rejected
@@ -92,21 +156,21 @@ route is unavailable — no exploit details — so it can be restored.
   under `.git/modules/**` or `.git/worktrees/**`, and a shallow
   boundary, are rejected rather than merely ignored; a clone you
   shallow-cloned, submodule-initialized, or added a linked
-  worktree to yourself will read as not READY, so reinstall it.
+  worktree to yourself will read as not INSTALLED-VERIFIED, so reinstall it.
   What is **not** claimed: the rest of `.git/` is not
   inventoried, and `.sample` hook files are allowed (git does
   not run them). See Residuals for exactly what may still be
-  present in a READY clone. The clone's local git config is
+  present in an INSTALLED-VERIFIED clone. The clone's local git config is
   allowlisted (only the
   keys a managed clone needs: core format/filemode/bare/log/ignorecase,
   object format, remote url/fetch, branch remote/merge) before status runs, so a locally planted filter
   driver, `include.path`, `core.worktree`, hooks path, fsmonitor, or
-  credential helper makes the clone not READY instead of executing
+  credential helper makes the clone not INSTALLED-VERIFIED instead of executing
   or redirecting verification. A clone whose local config you
-  customized beyond that allowlist will read as not READY;
+  customized beyond that allowlist will read as not INSTALLED-VERIFIED;
   reinstall it rather than widening the allowlist.
 - Recipe/material/generator commands execute no backend; they print a
-  job spec (`modal_sent:false`). Run those backends isolated
+  job spec (`modal_sent:false`, `executor_ready:false`, exit 1). Run those backends isolated
   (no network, non-root) inside the manifest's forbidden boundaries.
 
 ## Installer
@@ -144,6 +208,15 @@ route is unavailable — no exploit details — so it can be restored.
   (FIFO/device/directory rejected before streaming). Symlink
   destinations and pin records are rejected
   (pin record written `O_EXCL|O_NOFOLLOW`).
+- Pinned public artifacts (Bob, Sculta; linux-x86_64 only) download
+  from the upstream release URL locked in the manifest; the pin,
+  not the URL, is the trust anchor. Sculta's `.tar.gz` verifies the
+  pinned archive size + SHA-256 before extraction. Extraction is
+  manual and member-by-member (never `extractall`): any member with
+  a traversal/absolute path, symlink/hardlink, device, or FIFO entry
+  anywhere in the archive aborts the install; exactly one regular
+  member with the pinned name and size is streamed out under a cap
+  and must match the binary pin before placement.
 
 ## Residuals (known, not hidden)
 
@@ -154,7 +227,7 @@ route is unavailable — no exploit details — so it can be restored.
   descendant that calls `setsid()` can escape it.
 - Hash-then-exec has a TOCTOU window on a hostile local filesystem;
   a pin binds the file checked, not its shared libraries/interpreter.
-- A READY clone may still contain things verification does not
+- An INSTALLED-VERIFIED clone may still contain things verification does not
   inventory: empty untracked directories in the working tree
   (git status does not report them, so they are not detected),
   and `.git/` contents beyond the structural checks above —
@@ -173,7 +246,7 @@ route is unavailable — no exploit details — so it can be restored.
   no code, and ignored/untracked **files** — the sibling-module
   case — are still caught. So the execution impact of this
   residual inside this tool is low, but it is a real limit:
-  READY means "tracked content and extra files verified as
+  INSTALLED-VERIFIED means "tracked content and extra files verified as
   described", not "the clone directory contains nothing else".
   If you run git or backend code in the clone yourself, outside
   this tool, ordinary git risks are yours again.
@@ -184,7 +257,7 @@ route is unavailable — no exploit details — so it can be restored.
   raw worktree bytes must equal the pinned tree blob, so an
   upstream whose pinned `.gitattributes` text/eol rules make
   checkout produce different raw bytes (e.g. CRLF) will read as
-  not READY and the installer will abort and remove the clone —
+  not INSTALLED-VERIFIED and the installer will abort and remove the clone —
   reinstalling reproduces the same result until the upstream pin
   or this policy changes; the allowlist is not widened to accept
   normalization. The same fail-closed outcome applies to clones

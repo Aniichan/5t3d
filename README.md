@@ -1,6 +1,6 @@
 # 5T3D
 
-**One CLI in front of fifteen pinned 3D backends — for AI agents, and for humans who like a CLI.**
+**One CLI in front of fifteen pinned 3D backends — three local executors, the rest an honest catalog — for AI agents, and for humans who like a CLI.**
 
 Authors: **Alvvy + Kiwkiw**. The orchestrator code in this repository is MIT.
 Every backend keeps its own license; nothing here relicenses other people's
@@ -9,59 +9,74 @@ work, and **no backend source, binary, or model weights are bundled**.
 5T3D is a single Python (stdlib-only) command-line orchestrator. Each backend
 runs as a separate external process and exchanges files (GLB, PNG, STEP,
 `.blend`, `scene.json`, `solution.json`, evidence reports). Binary/solver
-hashes are verified before execution; clone backends are READY only after
-HEAD + clean-tree re-verification (a pin record alone is never enough).
-Recipe/material/generator backends are never executed by this CLI at all —
-they get a job spec. It is **not** a source merge.
+hashes are verified before execution; clone backends are INSTALLED-VERIFIED
+only after HEAD + clean-tree re-verification (a pin record alone is never
+enough). It is **not** a source merge.
+
+Two words, kept separate everywhere (status, JSON, exit codes):
+
+- **INSTALLED-VERIFIED** — the pin verifies (size + SHA-256, or HEAD +
+  clean tree). Reachable from public information alone for **10/15**
+  backends (Bob + Sculta public artifacts, 8 clones with a recorded
+  upstream). The other 5 are BYO: 2 binaries, 3 clone sources you verify.
+- **EXECUTOR-READY** — installed-verified **and** this CLI really executes
+  the backend locally. That is **3/15**: Bob (GLB + PNG), Sculta (GLB),
+  and the blender-anything solver. Rust3D/RustBlender are probe-only here;
+  the other 10 are catalog/job-spec only (`modal_sent:false`, exit 1,
+  nothing executed), however well their pins verify.
 
 > **Status, honestly:** every backend was **tested once, within a narrow dummy
 > scope** (small/synthetic scenes, mostly on Modal GPU/CPU sandboxes).
-> READY in this CLI means ready *within that tested scope only* — not
+> Executor-ready means ready *within that tested scope only* — not
 > production-hardened, not commercial clearance, not a photoreal claim.
 > Several backends are optional, conditional, internal-only, or on hold
 > (see the table). Read [Limitations](#limitations) before believing anything.
 
 ## Who is it for?
 
-- **AI agents** get a machine-readable contract: a JSON manifest of pinned
-  backends whose security fields are locked by the validator, deterministic
-  exit codes, `--json` status (including how each READY was verified), job
-  specs that execute no backend (`modal_sent:false`), and evidence labels
+- **AI agents** get a machine-readable contract: [`AGENTS.md`](AGENTS.md), a
+  JSON manifest of pinned backends whose security fields are locked by the
+  validator, deterministic exit codes (never claim READY on a non-zero
+  exit), `--json` status with separate `executor_ready` /
+  `installed_verified` counts and per-backend booleans, job specs that
+  execute no backend (`modal_sent:false`), and evidence labels
   (`measured` / `estimated` / `guessed`) so an agent can tell what was
   measured from what was inferred.
 - **Humans** get the same CLI directly: check backend health, install pinned
-  backends, run the local reconstruction solver, read evidence reports.
+  backends, run the local Bob/Sculta executors and the reconstruction
+  solver, read evidence reports.
 
 ## Backends
 
-| Backend | Tier | License | Tested scope (once, scoped) |
-|---|---|---|---|
-| Bob 1.3.3 | core | MIT | GLB parts load → GLB + PNG render |
-| Sculta 0.6.0 | core | MIT since v0.6.0 (≤0.5.1 GPL) | GLB scene feeding the Bob pipeline |
-| Rust3D 0.3.0 | core | MIT OR Apache-2.0 | CPU headless add-mesh/save/open/export GLB + MCP stdio; GPU render/picture dummy |
-| blender-anything | core | MIT | Local solver: synthetic courtyard, 24 cameras, 61 points, median 1.31 px |
-| RustBlender | **optional-gpl** | **GPL-3.0-or-later, not bundled** | Trusted `.blend` info + save roundtrip headless; one GPU render dummy |
-| Material Maker | optional | MIT | Bundled bricks → PNG maps 512/1024 via Godot debug-export, once |
-| Floorcery | optional | MIT (assets CC0) | Floor-plan editor + dev-mode MCP tab; contractor ZIP/SVG; QC 38/38 scoped. **No GLB export exists** |
-| Mesh2Motion | optional | MIT (assets CC0/CC-BY/CC-SA per asset) | Build + serve + library inventory only; GUI/rigging/export **unproven** |
-| TripoSG | optional | MIT (DINOv2 Apache-2.0) | Two synthetic RGBA inputs → 50k-face POSITION-only GLB; real photos untested |
-| NeDO | optional | Apache-2.0 code | Cloth-sphere rollout 7 frames; checkpoint provenance is a third-party claim |
-| Blosm | **optional-gpl** | **GPL-3.0-or-later, not bundled** (OSM data ODbL) | Local synthetic `.osm`, 12 buildings one mesh; **roads missing from GLB** |
-| GNM | **optional-conditional** | Apache-2.0 | Default head only (empty eyes, bald, plastic); dep pinning + full scan still required |
-| 3D New Era | **optional-conditional** | MIT OR Apache-2.0 | MCP HTTP loopback Bearer-only → GLB + cut-list; QC 36/37, **query-token residual** (below) |
-| Infinigen | **internal only** | BSD-3-Clause code; **output license unclear** | Internal renders only; do not distribute/commercialize outputs |
-| PartCrafter | **HOLD** | MIT card, **commercial hold** | 3 part runs, stray parts present; encoder exception unclear |
+| Backend | Tier | Execution here | License | Tested scope (once, scoped) |
+|---|---|---|---|---|
+| Bob 1.3.3 | core | **local executor** (GLB + PNG) | MIT | GLB parts load → GLB + PNG render |
+| Sculta 0.6.0 | core | **local executor** (GLB) | MIT since v0.6.0 (≤0.5.1 GPL) | GLB scene feeding the Bob pipeline |
+| blender-anything | core | **local executor** (solver) | MIT | Local solver: synthetic courtyard, 24 cameras, 61 points, median 1.31 px |
+| Rust3D 0.3.0 | core | probe-only, BYO binary | MIT OR Apache-2.0 | CPU headless add-mesh/save/open/export GLB + MCP stdio; GPU render/picture dummy |
+| RustBlender | **optional-gpl** | probe-only, BYO binary | **GPL-3.0-or-later, not bundled** | Trusted `.blend` info + save roundtrip headless; one GPU render dummy |
+| Material Maker | optional | catalog/job-spec | MIT | Bundled bricks → PNG maps 512/1024 via Godot debug-export, once |
+| Floorcery | optional | catalog/job-spec | MIT (assets CC0) | Floor-plan editor + dev-mode MCP tab; contractor ZIP/SVG; QC 38/38 scoped. **No GLB export exists** |
+| Mesh2Motion | optional | catalog/job-spec | MIT (assets CC0/CC-BY/CC-SA per asset) | Build + serve + library inventory only; GUI/rigging/export **unproven** |
+| TripoSG | optional | catalog/job-spec | MIT (DINOv2 Apache-2.0) | Two synthetic RGBA inputs → 50k-face POSITION-only GLB; real photos untested |
+| NeDO | optional | catalog/job-spec, BYO source | Apache-2.0 code | Cloth-sphere rollout 7 frames; checkpoint provenance is a third-party claim |
+| Blosm | **optional-gpl** | catalog/job-spec | **GPL-3.0-or-later, not bundled** (OSM data ODbL) | Local synthetic `.osm`, 12 buildings one mesh; **roads missing from GLB** |
+| GNM | **optional-conditional** | catalog/job-spec, BYO source | Apache-2.0 | Default head only (empty eyes, bald, plastic); dep pinning + full scan still required |
+| 3D New Era | **optional-conditional** | catalog/job-spec | MIT OR Apache-2.0 | MCP HTTP loopback Bearer-only → GLB + cut-list; QC 36/37, **query-token residual** (below) |
+| Infinigen | **internal only** | catalog/job-spec, BYO source | BSD-3-Clause code; **output license unclear** | Internal renders only; do not distribute/commercialize outputs |
+| PartCrafter | **HOLD** | catalog/job-spec | MIT card, **commercial hold** | 3 part runs, stray parts present; encoder exception unclear |
 
 Full per-backend scope, forbidden paths, and untested areas live in
 [`manifest.json`](manifest.json) and [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md).
 The CLI validator locks **every** security-relevant field per backend —
 kind, tier, license and license note, scope, forbidden, untested,
 proven_runs, readiness gate, upstream, pinned commit/version, pinned
-SHA-256 and size, binary candidates, solver script, env vars, version/probe
-args — to the exact values compiled into `5t3d.py`. Editing the manifest to
-widen scope, swap a hash/binary/solver/upstream, drop a forbidden entry, or
-invent a proven run is rejected with exit 2. Changing a locked value
-requires a new dummy test plus independent QC.
+SHA-256 and size, public artifact URL/archive pin, binary candidates,
+solver script, env vars, version/probe args — to the exact values compiled
+into `5t3d.py`. Editing the manifest to widen scope, swap a
+hash/binary/solver/upstream/artifact, drop a forbidden entry, or invent a
+proven run is rejected with exit 2. Changing a locked value requires a new
+dummy test plus independent QC.
 
 `proven_runs` is the recipe job-spec list; it is empty for the core
 binary/solver backends (Bob, Sculta, RustBlender, Rust3D,
@@ -76,6 +91,7 @@ and non-empty elsewhere does not mean production-proven.
   must use the `Authorization: Bearer` header **only** and never put a token
   in a URL. Host checking covers `/mcp` only; 13 relevant OSV findings +
   5 unmaintained packages are recorded, not clean. Release build untested.
+  This repository contains no 3D New Era wrapper.
 - **PartCrafter** commercial use/bundling is on HOLD until an encoder
   license exception is clarified. RMBG-1.4 and Gemini/VLM paths are forbidden.
 - **Infinigen** output license is unclear: internal use only.
@@ -87,38 +103,51 @@ and non-empty elsewhere does not mean production-proven.
 ## Install
 
 Requirements: Python 3.10+, git (for clone backends). No pip dependencies.
+Bob/Sculta public artifacts are **linux-x86_64 only**.
 
 ```bash
 git clone <this-repo> 5t3d && cd 5t3d
 python3 install.py list
-python3 5t3d.py status            # honest: NOT INSTALLED until you install
+python3 5t3d.py status            # honest: 0/15 EXECUTOR-READY, exit 1
 ```
 
-Install a backend (clone over **https only** at the pinned commit with HEAD
-+ clean-tree verification, or a binary whose pinned size + SHA-256 verify
-before placement; installed files land in gitignored `backends/<id>/`):
+Install the three local executors from public sources:
 
 ```bash
-python3 install.py blender-anything                 # clone at pinned commit
-python3 install.py bob --source /path/to/bob        # binary, hash-verified
-python3 install.py rustblender --accept-gpl --source /path/to/rustblender
-python3 install.py partcrafter --accept-hold        # internal evaluation only
-python3 install.py infinigen --accept-internal --source <git-url-you-verified>
-python3 5t3d.py status --json
+python3 install.py bob                # pinned upstream release artifact, hash-verified
+python3 install.py sculta             # pinned upstream .tar.gz; archive + member hash-verified
+python3 install.py blender-anything   # clone at pinned commit, HEAD + clean tree verified
+python3 5t3d.py status --json         # executor_ready: 3, installed_verified: 3
 ```
 
-Notes: binary SHA-256 pins match the exact artifacts we tested (for
-RustBlender/Rust3D, our stripped builds). **This repository publishes no
-download that matches the Bob/Sculta/RustBlender/Rust3D pins** — there is
-no public artifact here that takes the core binaries to READY; you must
-supply a build matching the pin, or build from the pinned upstream/commit
-and re-pin locally only if you trust your build (a from-source build will
-differ and honestly report `PIN MISMATCH`). Clone sources must be
-`https://` URLs (`ext::`/ssh/file/local paths are rejected); credentials
-in a clone URL are redacted from all output and records, but prefer a git
-credential helper. Some upstreams are not recorded in the manifest
-(Infinigen, GNM, NeDO) — the installer then requires an https `--source`
-that you verified yourself.
+Bob and Sculta are downloaded by the installer from the upstream releases
+recorded in `manifest.json` (Bob `v1.3.3` `bob-linux-x86_64`; Sculta
+`v0.6.0` `sculta-linux-x86_64-musl.tar.gz`, member `sculta` extracted).
+Archive and binary size + SHA-256 pins verify **before** placement under
+gitignored `backends/<id>/`. No backend binary is bundled or republished
+by this repository. On other platforms, or to use your own build, pass
+`--source <path|https URL>`; it must still match the pin. Building from
+the pinned upstream commit is legitimate under each license, but a
+from-source build will differ from the pin and be rejected until a re-pin
+passes dummy test + QC.
+
+Everything else installs the same pinned way, but stays catalog/job-spec
+or probe-only here:
+
+```bash
+python3 install.py floorcery                                  # clone at pinned commit
+python3 install.py rustblender --accept-gpl --source /path/to/rustblender
+python3 install.py partcrafter --accept-hold                  # internal evaluation only
+python3 install.py infinigen --accept-internal --source <git-url-you-verified>
+```
+
+Notes: clone sources must be `https://` URLs (`ext::`/ssh/file/local paths
+are rejected); credentials in a clone URL are redacted from all output and
+records, but prefer a git credential helper. Some upstreams are not
+recorded in the manifest (Infinigen, GNM, NeDO) — the installer then
+requires an https `--source` that you verified yourself. Rust3D/RustBlender
+binary pins match the exact artifacts we tested (stripped builds); no
+public download recorded here matches them, so they are BYO.
 
 ## Use
 
@@ -126,53 +155,92 @@ that you verified yourself.
 python3 5t3d.py status [--json] [--no-version-probe]
 python3 5t3d.py doctor
 python3 5t3d.py backends
-python3 5t3d.py reconstruct scene.json --out out/          # local solver
+python3 5t3d.py bob examples/tiny.pipe --out out/        # GLB + PNG, local
+python3 5t3d.py sculta examples/tiny.pipe --out out/     # GLB, local
+python3 5t3d.py reconstruct scene.json --out out/        # local solver
 python3 5t3d.py reconstruct scene.json --out out/ --modal  # + job spec, sends nothing
 python3 5t3d.py evidence out/evidence.json
-python3 5t3d.py material --size 1024 --json   # job spec only, executes nothing
+python3 5t3d.py material --size 1024 --json   # job spec only, executes nothing, exit 1
 python3 5t3d.py floorcery --json              # same for every recipe backend
 python3 5t3d.py 3d-new-era --json
 ```
 
-Recipe/material/generator commands print status + a job spec only
-(`modal_sent:false`). They execute no backend and no hosted function is
-included; running those backends is your own isolated job, inside the
-forbidden/untested boundaries in the manifest. Status re-verifies clone
-HEAD + clean tree via git, so a forged pin record cannot fake READY.
+See [`examples/`](examples/) for the exact tiny-scene commands.
+Executors refuse to run unless the binary/solver is INSTALLED-VERIFIED,
+refuse symlink scripts/outputs and overwrites without `--force`, run with
+a minimal environment and capped output, and magic-check GLB/PNG outputs
+in a private staging directory before installing them as one set under a
+per-output-directory flock (no-replace link for new finals; `--force`
+swaps via renameat2 `RENAME_EXCHANGE` with identity-checked
+rollback/preservation, refused fail-closed where renameat2 is
+unavailable). Within that lock an install failure rolls back
+all-or-nothing while the process is alive; it is **not
+crash-atomic** — a killed process or power loss mid-install can
+leave a partial set (some finals new, some old) plus a leftover
+`.5t3d-stage-*` directory in `--out`, with no journal or automatic
+recovery. Manual recovery: inspect the finals and any
+`.5t3d-stage-*` / `.5t3d-backup-*` entries beside them, decide which
+set you want, then re-run with `--force`. Against a non-cooperating
+concurrent writer rollback is best-effort; every final is re-checked
+to still hold the staged file before previous outputs are dropped
+and again before success is claimed, and the error says what was
+restored, preserved beside the final, and/or kept in staging (all
+that apply in a mixed rollback). The re-check proves the final
+still holds the staged file, not that a writer with write access
+did not mutate its contents in place (same inode).
+Scene scripts are code: run only scripts
+you trust (Sculta runs `--strict --no-fs`; Bob has no proven no-fs flag
+here, so its `load()` paths are the author's responsibility).
 
-Exit codes: `0` ready/success · `1` not ready (honest report, not a crash) ·
-`2` bad arguments or invalid manifest.
+Recipe/material/generator commands print status + a job spec only
+(`modal_sent:false`, `executor_ready:false`, exit 1). They execute no
+backend and no hosted function is included; running those backends is
+your own isolated job, inside the forbidden/untested boundaries in the
+manifest. Status re-verifies clone HEAD + clean tree via git, so a forged
+pin record cannot fake INSTALLED-VERIFIED.
+
+Exit codes: `0` executor-ready/success · `1` not executor-ready (honest
+report, not a crash) · `2` bad arguments or invalid manifest.
+**Never claim READY when the exit code is not 0.**
 
 **Manifest trust boundary:** `manifest.json` is trusted config, locked
 field-by-field by the validator. A pin proves integrity against that
 manifest, not provenance. Never run probing `status`/`doctor` against an
 untrusted manifest — use `backends` (no execution) or
 `--no-version-probe` (no backend execution; git HEAD re-verification
-still runs).
+still runs). Hash-only verification can mark a binary
+INSTALLED-VERIFIED, but never EXECUTOR-READY: a binary executor
+(Bob/Sculta) counts as executor-ready only after a successful
+version/probe run in that same status check, so
+`status --no-version-probe` reports at most the solver (1/15).
 
 ## Limitations
 
 - Tested once, scoped dummy. No backend is production-proven here.
-- The Blender build/render stage after the solver is a self-hosted GPU job;
-  it is **not included** in this repository (`--modal` writes a job spec only).
+- Only Bob, Sculta, and the blender-anything solver execute through this
+  CLI (3/15 executor-ready at most). The Blender build/render stage after
+  the solver is a self-hosted GPU job; it is **not included** in this
+  repository (`--modal` writes a job spec only).
+- Bob/Sculta public artifacts are linux-x86_64 only. Rust3D/RustBlender
+  are BYO binaries with no recorded public download matching their pins;
+  Infinigen/GNM/NeDO need a `--source` you verified yourself.
 - Raw phone-video frames/marking, real-photo image-to-3D, GUI paths,
   body-contact cloth, large-city imports, and several other paths are
   untested; the manifest lists them per backend under `untested`.
 - Pin records under `backends/` are local records, not proof of origin;
-  READY additionally requires HEAD + clean-tree re-verification (clones)
-  or size + SHA-256 (binaries/solver). A pin binds the file itself, not
-  its shared libraries or interpreter, and hash-then-exec has a TOCTOU
-  window on a hostile local filesystem. Process-group containment is
-  best-effort, not a sandbox (a `setsid()` descendant can escape it).
-- No public download in this repo matches the core binary pins (see
-  Install notes); core READY from repo information alone is not promised.
+  INSTALLED-VERIFIED additionally requires HEAD + clean-tree
+  re-verification (clones) or size + SHA-256 (binaries/solver). A pin
+  binds the file itself, not its shared libraries or interpreter, and
+  hash-then-exec has a TOCTOU window on a hostile local filesystem.
+  Process-group containment is best-effort, not a sandbox (a `setsid()`
+  descendant can escape it).
 - This README is a summary; `manifest.json` is the contract. If they ever
   disagree, believe the narrower claim and file an issue.
 
 ## License
 
 MIT for the 5T3D orchestrator (`5t3d.py`, `install.py`, `manifest.json`,
-docs, tests) — see [LICENSE](LICENSE), Copyright (c) 2026 Alvvy and Kiwkiw,
-and [NOTICE.md](NOTICE.md) for the scope note. Backends are third-party
-works under their own licenses; see
+docs, examples, tests) — see [LICENSE](LICENSE), Copyright (c) 2026 Alvvy
+and Kiwkiw, and [NOTICE.md](NOTICE.md) for the scope note. Backends are
+third-party works under their own licenses; see
 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). This is not legal advice.

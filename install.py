@@ -3,9 +3,17 @@
 
 Nothing is bundled in this repository. This installer either:
   * clones a backend repository over HTTPS only and checks out the
-    exact pinned commit, verifying HEAD + a clean tree afterwards, or
-  * copies/downloads a binary you point it at and verifies the
-    pinned size + SHA-256 BEFORE placing it under backends/<id>/.
+    exact pinned commit, verifying HEAD + a clean tree afterwards,
+  * downloads a pinned public upstream release artifact recorded
+    in the manifest (Bob, Sculta; linux-x86_64 only) and verifies
+    the pinned size + SHA-256 BEFORE placing it under
+    backends/<id>/ -- for Sculta the pinned .tar.gz archive hash
+    verifies first, then only the pinned member is extracted and
+    its binary pin verifies, or
+  * copies/downloads a binary you point it at (--source) and
+    verifies the same pins before placement.
+No backend binary is republished by this repository; public
+artifacts come from the upstream release recorded in the manifest.
 
 Fail-closed gates:
   * optional-gpl backends (RustBlender, Blosm) need --accept-gpl:
@@ -58,6 +66,13 @@ Source rules (hostile-source safe):
     capped at the pinned size while reading. A local binary source
     must be a regular file (FIFO/device/directory rejected before
     streaming, verified on the opened fd).
+  * Archive artifacts (.tar.gz) verify the pinned archive size +
+    SHA-256 before anything is extracted. Extraction is manual,
+    member-by-member, never extractall: every member must be a
+    plain relative path with no traversal, symlink/hardlink,
+    device, or FIFO entries anywhere in the archive; exactly one
+    regular member with the pinned name and pinned binary size is
+    streamed out under a cap and must match the binary pin.
   * Symlink destinations (backends/, clone dir, binary dest, pin
     record) are rejected; the pin record is written O_EXCL|O_NOFOLLOW.
 
@@ -72,11 +87,13 @@ import json
 import os
 import re
 import selectors
+import platform
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -1150,6 +1167,88 @@ def _open_regular_file(path: Path) -> int:
     return fd
 
 
+def _public_artifact_supported(entry: dict) -> bool:
+    """Pinned public artifacts are linux-x86_64 builds. On any
+    other platform the default download would install a binary
+    that cannot run, so refuse it and let --source decide."""
+    art = entry.get("public_artifact") or {}
+    if art.get("platform") != "linux-x86_64":
+        return False
+    return (platform.system() == "Linux"
+            and platform.machine() in ("x86_64", "amd64"))
+
+
+def _extract_pinned_member(archive_path: Path, member_name: str,
+                           pinned_size: int, pinned_sha256: str,
+                           dest_dir: Path) -> Path | None:
+    """Extract exactly one pinned regular member from a verified
+    .tar.gz archive into a temp file in dest_dir. Returns the temp
+    path, or None (printing the reason) on any violation: unsafe
+    member paths/types anywhere in the archive, a missing or
+    duplicate pinned member, a size mismatch, or a binary pin
+    mismatch. Never uses extractall; the member is streamed under
+    the pinned-size cap."""
+    tmp_path: Path | None = None
+    keep = False
+    try:
+        with tarfile.open(archive_path, "r:gz") as tar:
+            found = None
+            for member in tar:
+                name = member.name
+                parts = name.split("/")
+                if (not name or name.startswith("/")
+                        or "\\" in name
+                        or any(part in ("", ".", "..") for part in parts)
+                        or member.issym() or member.islnk()
+                        or member.isdev() or member.isfifo()):
+                    print(f"ERROR: unsafe archive member {clean(name)!r}; "
+                          "nothing installed", file=sys.stderr)
+                    return None
+                if name == member_name:
+                    if found is not None:
+                        print("ERROR: duplicate pinned archive member; "
+                              "nothing installed", file=sys.stderr)
+                        return None
+                    found = member
+            if found is None or not found.isfile():
+                print(f"ERROR: pinned archive member {member_name!r} "
+                      "missing or not a regular file; nothing "
+                      "installed", file=sys.stderr)
+                return None
+            if found.size != pinned_size:
+                print(f"ERROR: archive member size {found.size} != "
+                      f"pinned {pinned_size}; nothing installed",
+                      file=sys.stderr)
+                return None
+            src = tar.extractfile(found)
+            if src is None:
+                print("ERROR: cannot read pinned archive member; "
+                      "nothing installed", file=sys.stderr)
+                return None
+            with tempfile.NamedTemporaryFile(
+                    dir=dest_dir, prefix=".5t3d-", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                total = _stream_capped(src, tmp, pinned_size,
+                                       time.monotonic() + 600)
+            if total != pinned_size:
+                print("ERROR: archive member extraction truncated or "
+                      "oversize; nothing installed", file=sys.stderr)
+                return None
+        if sha256_file(tmp_path) != pinned_sha256:
+            print("ERROR: extracted binary pin mismatch; file "
+                  "discarded, nothing installed", file=sys.stderr)
+            return None
+        keep = True
+        return tmp_path
+    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+        print(f"ERROR: archive extraction failed: {clean(exc)}; "
+              "nothing installed", file=sys.stderr)
+        return None
+    finally:
+        if tmp_path is not None and not keep:
+            tmp_path.unlink(missing_ok=True)
+
+
 def install_binary(entry: dict, source: str, dry_run: bool) -> int:
     err = validate_binary_source(source)
     if err:
@@ -1157,7 +1256,22 @@ def install_binary(entry: dict, source: str, dry_run: bool) -> int:
         return 2
     dest = ROOT / entry["binary_candidates"][0]
     pinned_size = entry["pinned_size_bytes"]
-    print(f"{entry['id']}: binary {redact_source(source)} -> {dest} "
+    art = entry.get("public_artifact") or {}
+    source_path = urllib.parse.urlsplit(source).path \
+        if source.startswith("https://") else source
+    is_archive = bool(art.get("archive_member")) and \
+        source_path.endswith(".tar.gz")
+    if source_path.endswith(".tar.gz") and not is_archive:
+        print("ERROR: .tar.gz source but no pinned archive artifact "
+              "is recorded for this backend; supply the extracted "
+              "binary matching the pin", file=sys.stderr)
+        return 2
+    fetch_size = art["archive_size_bytes"] if is_archive else pinned_size
+    fetch_sha = art["archive_sha256"] if is_archive else \
+        entry["pinned_sha256"]
+    kind = (f"archive member {art['archive_member']!r} from "
+            if is_archive else "binary ")
+    print(f"{entry['id']}: {kind}{redact_source(source)} -> {dest} "
           f"(pin sha256 {entry['pinned_sha256'][:12]}..., "
           f"{pinned_size} bytes)")
     problem = _dest_problem(dest)
@@ -1207,30 +1321,40 @@ def install_binary(entry: dict, source: str, dry_run: bool) -> int:
                     length = resp.headers.get("Content-Length")
                     if length is not None:
                         try:
-                            if int(length) > pinned_size:
+                            if int(length) > fetch_size:
                                 print("ERROR: Content-Length exceeds "
                                       "pinned size; aborted",
                                       file=sys.stderr)
                                 return 1
                         except ValueError:
                             pass
-                    total = _stream_capped(resp, tmp, pinned_size,
+                    total = _stream_capped(resp, tmp, fetch_size,
                                            deadline)
             else:
                 with os.fdopen(local_fd, "rb") as fh:
                     local_fd = None  # fdopen owns the fd now
-                    total = _stream_capped(fh, tmp, pinned_size, deadline)
+                    total = _stream_capped(fh, tmp, fetch_size, deadline)
             if total is None:
                 print(f"ERROR: source exceeds pinned size "
-                      f"({pinned_size} bytes) or timed out; aborted, "
+                      f"({fetch_size} bytes) or timed out; aborted, "
                       "nothing installed", file=sys.stderr)
                 return 1
         size = tmp_path.stat().st_size
         digest = sha256_file(tmp_path)
-        if size != pinned_size or digest != entry["pinned_sha256"]:
-            print(f"ERROR: pin mismatch (size {size}, sha256 {digest}); "
-                  "file discarded, nothing installed", file=sys.stderr)
+        if size != fetch_size or digest != fetch_sha:
+            label = "archive pin" if is_archive else "pin"
+            print(f"ERROR: {label} mismatch (size {size}, "
+                  f"sha256 {digest}); file discarded, nothing "
+                  "installed", file=sys.stderr)
             return 1
+        if is_archive:
+            extracted = _extract_pinned_member(
+                tmp_path, art["archive_member"], pinned_size,
+                entry["pinned_sha256"], dest.parent)
+            tmp_path.unlink(missing_ok=True)
+            tmp_path = extracted
+            if tmp_path is None:
+                return 1
         if dest.is_symlink() or dest.exists():
             print(f"ERROR: {dest} appeared during install; refusing "
                   "to overwrite", file=sys.stderr)
@@ -1238,7 +1362,16 @@ def install_binary(entry: dict, source: str, dry_run: bool) -> int:
         os.chmod(tmp_path, 0o755)
         tmp_path.replace(dest)
         tmp_path = None
-        print("  OK: size + SHA-256 pin verified before placement")
+        print("  OK: size + SHA-256 pin verified before placement"
+              + (" (archive pin + member binary pin)"
+                 if is_archive else ""))
+        if entry.get("id") in ("bob", "sculta"):
+            print("  NOTE: only the binary was installed; no upstream "
+                  "MIT notice sits beside it. Before redistributing "
+                  "this binary, obtain the upstream copyright + "
+                  "license notice for the pinned version (see "
+                  "THIRD-PARTY-LICENSES.md) and include it with "
+                  "every copy.")
         return 0
     except (OSError, urllib.error.URLError, ValueError,
             http.client.HTTPException) as exc:
@@ -1260,7 +1393,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("backend", nargs="?", help="backend id, or 'list'")
     parser.add_argument("--source", default=None,
                         help="https git URL (clone backends) or binary "
-                             "path / https URL (binary backends)")
+                             "path / https URL (binary backends); "
+                             "default: pinned public upstream artifact "
+                             "where recorded (bob, sculta), else the "
+                             "recorded upstream clone URL")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--accept-gpl", action="store_true")
     parser.add_argument("--accept-hold", action="store_true")
@@ -1271,8 +1407,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.backend or args.backend == "list":
         for b in manifest["backends"]:
             pin = b.get("pinned_commit") or b.get("pinned_version")
+            if b.get("public_artifact"):
+                route = "public-artifact"
+            elif b["kind"] == "binary":
+                route = "byo-binary"
+            elif b.get("upstream"):
+                route = "clone-upstream"
+            else:
+                route = "byo-source"
             print(f"{b['id']:<18} {b['kind']:<9} {b['tier']:<34} "
-                  f"{b['license']} @ {str(pin)[:12]}")
+                  f"{route:<16} {b['license']} @ {str(pin)[:12]}")
         return 0
     entry = next((b for b in manifest["backends"]
                   if b["id"] == args.backend), None)
@@ -1291,11 +1435,30 @@ def main(argv: list[str] | None = None) -> int:
     for f in entry["forbidden"]:
         print(f"  forbidden: {f}")
     if entry["kind"] == "binary":
-        if not args.source:
-            print("ERROR: binary backends need --source <path|https URL> "
-                  "of a build matching the pin", file=sys.stderr)
+        source = args.source
+        if not source and entry.get("public_artifact"):
+            if not _public_artifact_supported(entry):
+                print(f"ERROR: pinned public artifact for "
+                      f"{entry['id']} is linux-x86_64 only; this "
+                      f"platform is {platform.system()}-"
+                      f"{platform.machine()}. Supply --source "
+                      "<path|https URL> of a build matching the pin "
+                      "yourself.", file=sys.stderr)
+                return 1
+            source = entry["public_artifact"]["url"]
+            print(f"  install: pinned public upstream artifact "
+                  f"{source}")
+        if not source:
+            print("ERROR: no public artifact is recorded for this "
+                  "binary backend; supply --source <path|https URL> "
+                  "of a build matching the pin (BYO). Building from "
+                  f"the pinned upstream ({entry.get('upstream')}) is "
+                  "legitimate under its license, but a from-source "
+                  "build will differ from the pin and be rejected "
+                  "until a re-pin passes dummy test + QC.",
+                  file=sys.stderr)
             return 2
-        return install_binary(entry, args.source, args.dry_run)
+        return install_binary(entry, source, args.dry_run)
     source = args.source or entry.get("upstream")
     if not source:
         print("ERROR: upstream not recorded for this backend; "

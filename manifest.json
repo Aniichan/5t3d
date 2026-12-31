@@ -1,13 +1,14 @@
 {
   "name": "5T3D",
-  "version": "0.4.0-prototype",
+  "version": "0.5.0-prototype",
   "schema_version": 1,
-  "architecture": "One stdlib-only Python CLI (5t3d.py) in front of fifteen separate, pinned external backends. Not a source merge; no backend source, binary, or model weights are bundled in this repository. Contracts between backends are files (GLB/PNG/STEP/.blend/scene.json/solution.json/evidence). Tested once, scoped (dummy/small scenes) - not production-hardened, not a photoreal claim.",
+  "architecture": "One stdlib-only Python CLI (5t3d.py) in front of fifteen separate, pinned external backends. Not a source merge; no backend source, binary, or model weights are bundled in this repository. Bob, Sculta, and the blender-anything solver execute locally through this CLI; Rust3D and RustBlender are probe-only; every other backend is catalog/job-spec only here. Contracts between backends are files (GLB/PNG/STEP/.blend/scene.json/solution.json/evidence). Tested once, scoped (dummy/small scenes) - not production-hardened, not a photoreal claim.",
   "license": "MIT for the 5T3D orchestrator code in this repository only (see LICENSE). Every backend keeps its own license (see THIRD-PARTY-LICENSES.md); nothing here relicenses other people's work.",
   "notes": [
     "Backends are installed externally with install.py (pinned commit or pinned SHA-256 verified before placement) into backends/<id>/, which is gitignored.",
-    "Status is fail-closed: a backend is READY only within its tested scope and only after its pin verifies. Not installed = NOT INSTALLED, exit 1.",
-    "Recipe/material/generator backends: the CLI prints status + a job spec only (modal_sent:false). It does not execute them and no hosted function is included.",
+    "Status is fail-closed and split: INSTALLED-VERIFIED means the pin verifies; EXECUTOR-READY additionally means this CLI executes the backend locally (Bob, Sculta, blender-anything solver). Not installed = NOT INSTALLED, exit 1.",
+    "Bob and Sculta install from pinned public upstream release artifacts (linux-x86_64 only), downloaded by install.py and verified against the pinned size + SHA-256 before placement; no backend binary is bundled or republished here.",
+    "Recipe/material/generator backends: the CLI prints status + a job spec only (modal_sent:false, exit 1). It does not execute them and no hosted function is included.",
     "GPL backends (RustBlender, Blosm) are optional and external. PartCrafter is on commercial HOLD. Infinigen output license is unclear (internal only). GNM and 3D New Era are conditional (see forbidden/untested)."
   ],
   "backends": [
@@ -28,6 +29,7 @@
       "proven_runs": [],
       "readiness_gate": null,
       "pinned_version": "1.3.3",
+      "pinned_commit": "1eb7333bbe6519fb262b0d6adef35cf2fdd2a074",
       "pinned_sha256": "4dddf1efefe726e28ce609f941261d51837717cc09961dfd063032f098e5d7d0",
       "pinned_size_bytes": 1249792,
       "binary_candidates": [
@@ -44,7 +46,11 @@
         [
           "--version"
         ]
-      ]
+      ],
+      "public_artifact": {
+        "url": "https://github.com/Bndrwe/bob/releases/download/v1.3.3/bob-linux-x86_64",
+        "platform": "linux-x86_64"
+      }
     },
     {
       "id": "sculta",
@@ -55,7 +61,7 @@
       "role": "Scripted modeling (Sculta-Pipe), GLB scene output.",
       "scope": "GLB scene feeding the Bob pipeline (tested once, scoped).",
       "license": "MIT (since v0.6.0)",
-      "license_note": "MIT since v0.6.0; v0.5.1 and earlier were GPL-3.0-or-later. License is per pinned version.",
+      "license_note": "MIT since v0.6.0; v0.5.1 and earlier were GPL-3.0-or-later. License is per pinned version. Keep upstream copyright + license notice if redistributed.",
       "forbidden": [],
       "untested": [
         "STEP/blueprint/preview paths not fully tested here."
@@ -63,6 +69,7 @@
       "proven_runs": [],
       "readiness_gate": null,
       "pinned_version": "0.6.0",
+      "pinned_commit": "b7079ac750f59270f8466f65af9dbf2e28db71de",
       "pinned_sha256": "91d11f6c9a3937fb8270a67e3764d97b7f7d05cb6aa3e0a5afdb641c952fcd9c",
       "pinned_size_bytes": 7596040,
       "binary_candidates": [
@@ -79,7 +86,14 @@
         [
           "--version"
         ]
-      ]
+      ],
+      "public_artifact": {
+        "url": "https://github.com/wrong-nebula/sculta/releases/download/v0.6.0/sculta-linux-x86_64-musl.tar.gz",
+        "platform": "linux-x86_64",
+        "archive_sha256": "60230f20dfc6f1474a45084d6529aa972d3f99ad74d78e13446e5ce0f9fa7345",
+        "archive_size_bytes": 6942217,
+        "archive_member": "sculta"
+      }
     },
     {
       "id": "rustblender",

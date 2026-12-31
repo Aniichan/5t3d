@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -74,16 +75,30 @@ class TestPublic(unittest.TestCase):
         rep = json.loads(r.stdout)
         self.assertEqual(rep["total"], 15)
         self.assertIn("HOLD", rep["warning"])
+        # Split counts: ready is executor-ready only.
+        self.assertEqual(rep["ready"], rep["executor_ready"])
+        self.assertLessEqual(rep["executor_ready"], 3)
+        self.assertLessEqual(rep["executor_ready"],
+                             rep["installed_verified"])
         for b in rep["backends"]:
             self.assertIn("verification", b)
-            if b["status"] != "READY":
+            self.assertEqual(b["installed_verified"],
+                             b["status"] == "INSTALLED-VERIFIED", b["id"])
+            self.assertEqual(
+                b["executor_ready"],
+                bool(b["installed_verified"]
+                     and b["id"] in cli.EXECUTOR_IDS), b["id"])
+            if b["status"] != "INSTALLED-VERIFIED":
                 self.assertIsNone(b["verification"], b["id"])
 
     def test_job_spec_sends_nothing(self):
         for cmd in ("floorcery", "3d-new-era", "partcrafter"):
             r = run(cmd, "--json")
+            # Job spec only: exit 1 even if installed-verified.
+            self.assertEqual(r.returncode, 1, cmd)
             rep = json.loads(r.stdout)
             self.assertFalse(rep["modal_sent"], cmd)
+            self.assertFalse(rep["executor_ready"], cmd)
             self.assertIn("executes no backend", rep["execution"])
         r = run("3d-new-era", "--run", "bogus", "--json")
         self.assertEqual(r.returncode, 2)
@@ -96,7 +111,11 @@ class TestPublic(unittest.TestCase):
         self.assertEqual(install("3d-new-era", "--dry-run").returncode, 1)
         self.assertEqual(install("3d-new-era", "--accept-conditional",
                                  "--dry-run").returncode, 0)
-        self.assertEqual(install("bob", "--dry-run").returncode, 2)
+        # Bob/Sculta default to pinned public upstream artifacts.
+        self.assertEqual(install("bob", "--dry-run").returncode, 0)
+        self.assertEqual(install("sculta", "--dry-run").returncode, 0)
+        # Rust3D has no recorded public artifact: BYO, exit 2.
+        self.assertEqual(install("rust3d", "--dry-run").returncode, 2)
         self.assertEqual(install("no-such-backend").returncode, 2)
 
     def test_evidence_counts(self):
@@ -219,6 +238,28 @@ class TestWideningLocked(unittest.TestCase):
                     expected_exit=0 if e["probe"]["expected_exit"] else 1))
             if "pin_note" in b:
                 add("pin_note", lambda e: e.update(pin_note="trust me"))
+            if "public_artifact" in b:
+                add("artifact-url", lambda e: e["public_artifact"].update(
+                    url="https://github.com/attacker/evil/releases/"
+                        "download/v9/evil"))
+                add("artifact-platform",
+                    lambda e: e["public_artifact"].update(
+                        platform="windows-x86_64"))
+                add("artifact-drop", lambda e: e.pop("public_artifact"))
+                if "archive_sha256" in b["public_artifact"]:
+                    add("archive-sha",
+                        lambda e: e["public_artifact"].update(
+                            archive_sha256="0" * 64))
+                    add("archive-size",
+                        lambda e: e["public_artifact"].update(
+                            archive_size_bytes=1))
+                    add("archive-member",
+                        lambda e: e["public_artifact"].update(
+                            archive_member="../evil"))
+            else:
+                add("add-artifact", lambda e: e.update(public_artifact={
+                    "url": "https://github.com/attacker/evil/x",
+                    "platform": "linux-x86_64"}))
         return cases
 
     def test_widening_every_field_every_backend(self):
@@ -280,6 +321,21 @@ class TestWideningLocked(unittest.TestCase):
             ("floorcery", "proven_runs", ["../evil"]),
             ("floorcery", "pinned_commit", "XYZ"),
             ("gnm", "readiness_gate", 123),
+            ("bob", "public_artifact", "https://github.com/x/y"),
+            ("bob", "public_artifact", {"url": 123,
+                                         "platform": "linux-x86_64"}),
+            ("bob", "public_artifact",
+             {"url": "https://github.com/Bndrwe/bob/x?token=1",
+              "platform": "linux-x86_64"}),
+            ("sculta", "public_artifact",
+             {"url": "https://github.com/wrong-nebula/sculta/x",
+              "platform": "linux-x86_64", "archive_sha256": "XYZ",
+              "archive_size_bytes": 1, "archive_member": "sculta"}),
+            ("sculta", "public_artifact",
+             {"url": "https://github.com/wrong-nebula/sculta/x",
+              "platform": "linux-x86_64",
+              "archive_sha256": "0" * 64,
+              "archive_size_bytes": True, "archive_member": "sculta"}),
         ]
         for bid, field, val in type_cases:
             bad = copy.deepcopy(m)
@@ -427,7 +483,7 @@ class TestPinRecordForgery(unittest.TestCase):
                 "source": "https://github.com/kafk3d/floorcery"}))
             r = run("floorcery", "--json", cwd=root)
             rep = json.loads(r.stdout)
-            self.assertNotEqual(rep["status"], "READY")
+            self.assertNotEqual(rep["status"], "INSTALLED-VERIFIED")
             self.assertFalse(rep["modal_sent"])
             self.assertEqual(r.returncode, 1)
 
@@ -443,14 +499,16 @@ class TestPinRecordForgery(unittest.TestCase):
                 "pinned_commit": floorcery["pinned_commit"]}))
             (dest / ".5t3d-pin.json").symlink_to(outside)
             r = run("floorcery", "--json", cwd=root)
-            self.assertNotEqual(json.loads(r.stdout)["status"], "READY")
+            self.assertNotEqual(json.loads(r.stdout)["status"],
+                                "INSTALLED-VERIFIED")
             (dest / ".5t3d-pin.json").unlink()
             (dest / ".5t3d-pin.json").write_text(json.dumps({
                 "id": "floorcery",
                 "pinned_commit": floorcery["pinned_commit"],
                 "source": "https://user:" + "secret@github.com/x/y.git"}))
             r = run("floorcery", "--json", cwd=root)
-            self.assertNotEqual(json.loads(r.stdout)["status"], "READY")
+            self.assertNotEqual(json.loads(r.stdout)["status"],
+                                "INSTALLED-VERIFIED")
 
     @unittest.skipUnless(shutil.which("git"), "git required")
     def test_wrong_head_clone_not_ready(self):
@@ -474,7 +532,8 @@ class TestPinRecordForgery(unittest.TestCase):
                 "pinned_commit": floorcery["pinned_commit"],
                 "source": "https://github.com/kafk3d/floorcery"}))
             r = run("floorcery", "--json", cwd=root)
-            self.assertNotEqual(json.loads(r.stdout)["status"], "READY")
+            self.assertNotEqual(json.loads(r.stdout)["status"],
+                                "INSTALLED-VERIFIED")
             self.assertEqual(r.returncode, 1)
 
 
@@ -1313,13 +1372,13 @@ class TestStatCacheForgery(unittest.TestCase):
                 return {"status": "UNKNOWN", "warnings": [],
                         "verification": None, "binary_path": None}
 
-            # Clean control: READY end-to-end.
+            # Clean control: INSTALLED-VERIFIED end-to-end.
             self.assertIsNone(cli._verify_clone_head(repo, head))
             self.assertIsNone(
                 installer._clone_integrity_problem(repo))
             result = cli.check_installed(entry, root,
                                          fresh_result())
-            self.assertEqual(result["status"], "READY")
+            self.assertEqual(result["status"], "INSTALLED-VERIFIED")
             # Same-size evil + old mtime (not racily clean) +
             # forged stat cache, pinned blob OID kept.
             (repo / "code.py").write_text('VALUE="EVIL!!"\n')
@@ -1338,7 +1397,7 @@ class TestStatCacheForgery(unittest.TestCase):
             self.assertEqual(
                 self._git(repo, env, "diff-files"), "")
             # Raw content hashing rejects in both modules and
-            # end-to-end READY is impossible.
+            # end-to-end INSTALLED-VERIFIED is impossible.
             err = cli._verify_clone_head(repo, head)
             self.assertIsNotNone(err)
             self.assertIn("tracked content mismatch", err)
@@ -1348,7 +1407,7 @@ class TestStatCacheForgery(unittest.TestCase):
             self.assertIn("tracked content mismatch", problem)
             result = cli.check_installed(entry, root,
                                          fresh_result())
-            self.assertNotEqual(result["status"], "READY")
+            self.assertNotEqual(result["status"], "INSTALLED-VERIFIED")
             self.assertEqual(result["status"], "PIN MISMATCH")
 
     @unittest.skipUnless(shutil.which("git"), "git required")
@@ -1614,9 +1673,1328 @@ class TestStatCacheForgery(unittest.TestCase):
         self.assertIn("hashed **raw, in-process**", text)
         self.assertIn("hash-object --path", text)
         self.assertIn("empty directory", text)
-        self.assertIn("fails closed as not READY", text)
+        self.assertIn("fails closed as not INSTALLED-VERIFIED", text)
         self.assertIn("reinstalling reproduces the same result",
                       text)
+
+
+class TestExecutorPublicCore(unittest.TestCase):
+    """Fix audit Meta: public core install, split readiness,
+    local Bob/Sculta executors, AGENTS/examples contract."""
+
+    def test_public_artifacts_exact_and_only_core(self):
+        m = manifest()
+        by = {b["id"]: b for b in m["backends"]}
+        self.assertEqual(
+            by["bob"]["public_artifact"]["url"],
+            "https://github.com/Bndrwe/bob/releases/download/"
+            "v1.3.3/bob-linux-x86_64")
+        self.assertEqual(by["bob"]["pinned_commit"],
+                         "1eb7333bbe6519fb262b0d6adef35cf2fdd2a074")
+        art = by["sculta"]["public_artifact"]
+        self.assertEqual(
+            art["url"],
+            "https://github.com/wrong-nebula/sculta/releases/"
+            "download/v0.6.0/sculta-linux-x86_64-musl.tar.gz")
+        self.assertEqual(
+            art["archive_sha256"],
+            "60230f20dfc6f1474a45084d6529aa972d3f99ad74d78e13446e5"
+            "ce0f9fa7345")
+        self.assertEqual(art["archive_size_bytes"], 6942217)
+        self.assertEqual(art["archive_member"], "sculta")
+        self.assertEqual(by["sculta"]["pinned_commit"],
+                         "b7079ac750f59270f8466f65af9dbf2e28db71de")
+        for bid, b in by.items():
+            if bid not in ("bob", "sculta"):
+                self.assertNotIn("public_artifact", b, bid)
+        self.assertEqual(cli.EXECUTOR_IDS,
+                         ("bob", "sculta", "blender-anything"))
+        # Public reachable arithmetic, from manifest facts only:
+        # installed-verified 10/15, executor-ready at most 3/15.
+        public_installed = sum(
+            1 for b in m["backends"]
+            if b.get("public_artifact") or b.get("upstream")
+            and b["kind"] != "binary")
+        self.assertEqual(public_installed, 10)
+
+    def test_installer_list_routes(self):
+        r = install("list")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("bob", r.stdout)
+        self.assertEqual(r.stdout.count("public-artifact"), 2)
+        self.assertEqual(r.stdout.count("byo-binary"), 2)
+        self.assertEqual(r.stdout.count("byo-source"), 3)
+
+    def _make_archive(self, td, members):
+        """members: list of (name, bytes|None, type, linkname)."""
+        path = Path(td) / "a.tar.gz"
+        with tarfile.open(path, "w:gz") as tar:
+            for name, data, typ, link in members:
+                info = tarfile.TarInfo(name)
+                info.type = typ
+                if link:
+                    info.linkname = link
+                if data is not None:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                else:
+                    tar.addfile(info)
+        return path
+
+    def test_archive_extract_pinned_member_and_hostile(self):
+        payload = b"fake-sculta-binary"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "dest"
+            dest.mkdir()
+            good = self._make_archive(td, [
+                ("sculta", payload, tarfile.REGTYPE, ""),
+                ("sculta-mcp", b"other", tarfile.REGTYPE, "")])
+            out = installer._extract_pinned_member(
+                good, "sculta", len(payload), digest, dest)
+            self.assertIsNotNone(out)
+            self.assertEqual(out.read_bytes(), payload)
+            out.unlink()
+            hostile = [
+                [("../evil", b"x", tarfile.REGTYPE, ""),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("/abs", b"x", tarfile.REGTYPE, ""),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("link", None, tarfile.SYMTYPE, "/etc/passwd"),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("hard", None, tarfile.LNKTYPE, "sculta"),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("fifo", None, tarfile.FIFOTYPE, ""),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("sculta", payload, tarfile.REGTYPE, ""),
+                 ("sculta", payload, tarfile.REGTYPE, "")],
+                [("other", payload, tarfile.REGTYPE, "")],
+                [("sculta", b"short", tarfile.REGTYPE, "")],
+            ]
+            for members in hostile:
+                bad = self._make_archive(td, members)
+                self.assertIsNone(
+                    installer._extract_pinned_member(
+                        bad, "sculta", len(payload), digest, dest),
+                    members)
+                self.assertEqual(list(dest.iterdir()), [], members)
+            # Pin mismatch after extraction: discarded, no temp leak.
+            wrong = self._make_archive(td, [
+                ("sculta", b"x" * len(payload), tarfile.REGTYPE, "")])
+            self.assertIsNone(installer._extract_pinned_member(
+                wrong, "sculta", len(payload), digest, dest))
+            self.assertEqual(list(dest.iterdir()), [])
+
+    def test_install_binary_archive_local_and_mismatch(self):
+        payload = b"fake-sculta-binary"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            root.mkdir()
+            archive = self._make_archive(td, [
+                ("sculta", payload, tarfile.REGTYPE, "")])
+            raw = archive.read_bytes()
+            entry = {
+                "id": "sculta",
+                "binary_candidates": ["backends/sculta/sculta"],
+                "pinned_size_bytes": len(payload),
+                "pinned_sha256": hashlib.sha256(payload).hexdigest(),
+                "public_artifact": {
+                    "url": "https://github.com/x/y/z.tar.gz",
+                    "platform": "linux-x86_64",
+                    "archive_sha256": hashlib.sha256(raw).hexdigest(),
+                    "archive_size_bytes": len(raw),
+                    "archive_member": "sculta"}}
+            with mock.patch.object(installer, "ROOT", root):
+                rc = installer.install_binary(
+                    entry, str(archive), dry_run=False)
+            self.assertEqual(rc, 0)
+            dest = root / "backends/sculta/sculta"
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertTrue(os.access(dest, os.X_OK))
+            # Archive pin mismatch: nothing installed.
+            root2 = Path(td) / "root2"
+            root2.mkdir()
+            bad = copy.deepcopy(entry)
+            bad["public_artifact"]["archive_sha256"] = "0" * 64
+            with mock.patch.object(installer, "ROOT", root2):
+                rc = installer.install_binary(
+                    bad, str(archive), dry_run=False)
+            self.assertEqual(rc, 1)
+            self.assertFalse((root2 / "backends/sculta/sculta").exists())
+            # .tar.gz for a backend without archive pin: exit 2.
+            plain = copy.deepcopy(entry)
+            del plain["public_artifact"]
+            with mock.patch.object(installer, "ROOT", root2):
+                rc = installer.install_binary(
+                    plain, str(archive), dry_run=False)
+            self.assertEqual(rc, 2)
+
+    def _fake_bob(self, td, glb=b"glTF-fake", png=None):
+        if png is None:
+            png = b"\x89PNG\r\n\x1a\n-fake"
+        fake = Path(td) / "fake-bob"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "out= render=\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --out) out=\"$2\"; shift 2;;\n"
+            "    --render) render=\"$2\"; shift 2;;\n"
+            "    *) shift;;\n"
+            "  esac\n"
+            "done\n"
+            f"printf '%s' '{glb.decode('latin1')}' > \"$out\"\n"
+            "printf '\\211PNG\\r\\n\\032\\n-fake' > \"$render\"\n"
+            if png.startswith(b"\x89PNG") else
+            "#!/bin/sh\n"
+            "out= render=\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --out) out=\"$2\"; shift 2;;\n"
+            "    --render) render=\"$2\"; shift 2;;\n"
+            "    *) shift;;\n"
+            "  esac\n"
+            "done\n"
+            f"printf '%s' '{glb.decode('latin1')}' > \"$out\"\n"
+            f"printf '%s' '{png.decode('latin1')}' > \"$render\"\n")
+        os.chmod(fake, 0o755)
+        return fake
+
+    def _scene_args(self, script, out, **kw):
+        class Args:
+            pass
+        a = Args()
+        a.input = str(script)
+        a.out = str(out)
+        a.force = kw.get("force", False)
+        a.json = kw.get("json", True)
+        a.width = kw.get("width", 320)
+        a.height = kw.get("height", 180)
+        a.spp = kw.get("spp", 8)
+        return a
+
+    def test_executor_plumbing_and_hostile_outputs(self):
+        m = manifest()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            script = td / "tiny.pipe"
+            script.write_text("base = box(1, 1, 1)\n")
+            fake = self._fake_bob(td)
+            checked = {"installed_verified": True,
+                       "binary_path": str(fake), "status":
+                       "INSTALLED-VERIFIED"}
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked):
+                out = td / "out"
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, out), m,
+                        ROOT / "manifest.json", "bob")
+                self.assertEqual(rc, 0)
+                rep = json.loads(buf.getvalue())
+                self.assertTrue(rep["executor_ready"])
+                self.assertFalse(rep["modal_sent"])
+                self.assertTrue((out / "scene.glb").read_bytes()
+                                .startswith(b"glTF"))
+                self.assertTrue((out / "scene.png").read_bytes()
+                                .startswith(b"\x89PNG"))
+                # Existing output without --force: exit 2.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, out), m,
+                        ROOT / "manifest.json", "bob")
+                self.assertEqual(rc, 2)
+                # Symlink final output: exit 2, target untouched.
+                victim = td / "victim"
+                victim.write_text("keep")
+                out2 = td / "out2"
+                out2.mkdir()
+                os.symlink(victim, out2 / "scene.glb")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, out2, force=True), m,
+                        ROOT / "manifest.json", "bob")
+                self.assertEqual(rc, 2)
+                self.assertEqual(victim.read_text(), "keep")
+            # Wrong magic: exit 1, no final claimed, no temp leak.
+            bad_fake = self._fake_bob(td, glb=b"NOPE-fake")
+            checked["binary_path"] = str(bad_fake)
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked):
+                out3 = td / "out3"
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, out3), m,
+                        ROOT / "manifest.json", "bob")
+                self.assertEqual(rc, 1)
+                self.assertFalse((out3 / "scene.glb").exists())
+                self.assertEqual(list(out3.iterdir()), [])
+            # Not installed-verified: executor never runs.
+            checked2 = {"installed_verified": False,
+                        "binary_path": None, "status": "NOT INSTALLED"}
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked2):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, td / "out4"), m,
+                        ROOT / "manifest.json", "sculta")
+                self.assertEqual(rc, 1)
+                self.assertFalse((td / "out4").exists())
+
+    def test_no_version_probe_never_executor_ready(self):
+        # Copilot major: hash+size alone = INSTALLED-VERIFIED only.
+        # executor_ready for a binary requires a successful probe in
+        # the same check; the aggregate count follows the stricter
+        # per-backend boolean.
+        m = manifest()
+        entry = copy.deepcopy(
+            next(b for b in m["backends"] if b["id"] == "bob"))
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            fake = td / "bob"
+            fake.write_text("#!/bin/sh\necho 'bob 1.3.3'\n")
+            os.chmod(fake, 0o755)
+            entry["env_vars"] = []
+            entry["binary_candidates"] = [str(fake)]
+            entry["pinned_size_bytes"] = fake.stat().st_size
+            entry["pinned_sha256"] = hashlib.sha256(
+                fake.read_bytes()).hexdigest()
+            hashed = cli.check_backend(entry, td, probe=False)
+            self.assertTrue(hashed["installed_verified"])
+            self.assertEqual(hashed["verification"], "sha256+size")
+            self.assertFalse(hashed["executor_ready"])
+            probed = cli.check_backend(entry, td, probe=True)
+            self.assertTrue(probed["installed_verified"])
+            self.assertTrue(probed["executor_ready"])
+            only_bob = {"backends": [entry]}
+            rep = cli.collect(only_bob, ROOT / "manifest.json",
+                              probe=False)
+            self.assertEqual(rep["installed_verified"], 1)
+            self.assertEqual(rep["executor_ready"], 0)
+            self.assertEqual(rep["ready"], 0)
+            self.assertFalse(rep["all_ready"])
+
+    def test_bob_force_directory_target_atomic(self):
+        # QC regression: --force with scene.png a directory must not
+        # half-replace the set (old scene.glb survives, rc 2, and
+        # the backend is never even run). Symmetric for scene.glb.
+        m = manifest()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            script = td / "tiny.pipe"
+            script.write_text("base = box(1, 1, 1)\n")
+            fake = self._fake_bob(td)
+            checked = {"installed_verified": True,
+                       "binary_path": str(fake), "status":
+                       "INSTALLED-VERIFIED"}
+            for dir_name, keep_name in (("scene.png", "scene.glb"),
+                                        ("scene.glb", "scene.png")):
+                out = td / ("out-" + dir_name)
+                out.mkdir()
+                (out / dir_name).mkdir()
+                (out / keep_name).write_text("OLD-KEEP")
+                with mock.patch.object(cli, "check_backend",
+                                       return_value=checked), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_scene(
+                        self._scene_args(script, out, force=True), m,
+                        ROOT / "manifest.json", "bob")
+                self.assertEqual(rc, 2, dir_name)
+                self.assertEqual((out / keep_name).read_text(),
+                                 "OLD-KEEP")
+                self.assertTrue((out / dir_name).is_dir())
+                self.assertEqual(
+                    sorted(p.name for p in out.iterdir()),
+                    sorted([dir_name, keep_name]))
+            # --force success replaces both, no staging leak.
+            out = td / "out-ok"
+            out.mkdir()
+            (out / "scene.glb").write_text("OLD-GLB")
+            (out / "scene.png").write_text("OLD-PNG")
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.cmd_scene(
+                    self._scene_args(script, out, force=True), m,
+                    ROOT / "manifest.json", "bob")
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "scene.glb").read_bytes()
+                            .startswith(b"glTF"))
+            self.assertTrue((out / "scene.png").read_bytes()
+                            .startswith(b"\x89PNG"))
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             ["scene.glb", "scene.png"])
+
+    def test_install_staged_race_no_replace_and_rollback(self):
+        # Copilot major: a final name that appears (or is a symlink)
+        # at install time is never followed or clobbered. Real
+        # rollback after a successful backup is asserted in
+        # test_install_staged_rollback_after_backup_multi_output.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out = td / "out"
+            out.mkdir()
+            stage = td / "stage"
+            stage.mkdir()
+            (stage / "scene.glb").write_bytes(b"glTF-new")
+            (stage / "scene.png").write_bytes(b"\x89PNG-new")
+            victim = td / "victim"
+            victim.write_text("keep")
+            os.symlink(victim, out / "scene.png")
+            failure = cli._install_staged(
+                out, stage, ["scene.glb", "scene.png"], force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertFalse((out / "scene.glb").exists())
+            self.assertEqual(victim.read_text(), "keep")
+            # Raced regular file without --force: no-replace.
+            (out / "scene.png").unlink()
+            (out / "scene.png").write_text("raced")
+            failure = cli._install_staged(
+                out, stage, ["scene.glb", "scene.png"], force=False)
+            self.assertIsNotNone(failure)
+            self.assertFalse((out / "scene.glb").exists())
+            self.assertEqual((out / "scene.png").read_text(), "raced")
+            # --force happy path replaces both atomically.
+            (out / "scene.glb").write_text("OLD-GLB")
+            failure = cli._install_staged(
+                out, stage, ["scene.glb", "scene.png"], force=True)
+            self.assertIsNone(failure)
+            self.assertEqual((out / "scene.glb").read_bytes(),
+                             b"glTF-new")
+            self.assertEqual((out / "scene.png").read_bytes(),
+                             b"\x89PNG-new")
+
+    def _staged_pair(self, td):
+        out = td / "out"
+        out.mkdir()
+        stage = td / "stage"
+        stage.mkdir()
+        (stage / "scene.glb").write_bytes(b"glTF-new")
+        (stage / "scene.png").write_bytes(b"\x89PNG-new")
+        (out / "scene.glb").write_text("OLD-GLB")
+        (out / "scene.png").write_text("OLD-PNG")
+        return out, stage
+
+    def test_install_staged_rollback_after_backup_multi_output(self):
+        # Copilot major: failure AFTER the first previous output
+        # was swapped aside must restore the whole old set, and
+        # when rollback itself fails the previous output must be
+        # preserved under a unique name -- never clobbering an
+        # existing .5t3d-backup-* and never deleted by cleanup.
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            calls = []
+
+            def fail_second(stage_fd, out_fd, name):
+                calls.append(name)
+                if len(calls) == 2:
+                    raise OSError(5, "injected install failure")
+                return real(stage_fd, out_fd, name)
+
+            with mock.patch.object(cli, "_exchange", fail_second):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 1)
+            self.assertIn("previous outputs restored", failure[0])
+            self.assertIn("best-effort", failure[0])
+            # Both old outputs back in place, no new file claimed,
+            # no backup leak, staged new files intact for retry.
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "OLD-GLB")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             names)
+            self.assertEqual((stage / "scene.glb").read_bytes(),
+                             b"glTF-new")
+            self.assertEqual((stage / "scene.png").read_bytes(),
+                             b"\x89PNG-new")
+
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            sentinel = out / ".5t3d-backup-scene.glb"
+            sentinel.write_text("SENTINEL")
+            real = cli._exchange
+            calls = []
+
+            def fail_install_and_rollback(stage_fd, out_fd, name):
+                calls.append(name)
+                if len(calls) == 1:
+                    return real(stage_fd, out_fd, name)
+                raise OSError(5, "injected failure")
+
+            with mock.patch.object(cli, "_exchange",
+                                   fail_install_and_rollback):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 1)
+            # Honest message: preserved beside, NOT restored.
+            self.assertIn("preserved beside the final", failure[0])
+            self.assertNotIn("previous outputs restored",
+                             failure[0])
+            self.assertEqual(sentinel.read_text(), "SENTINEL")
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-GLB")
+            self.assertIn(preserved[0].name, failure[0])
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+
+    def test_install_staged_concurrent_writer_race_preserved(self):
+        # A non-cooperating writer swapping the final between
+        # re-validation and the atomic exchange must be detected
+        # by inode identity: the raced file (or directory) goes
+        # back to its name, nothing new is installed, and the
+        # raced inode is never discarded as a "backup".
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            raced = []
+
+            def swap_then_exchange(stage_fd, out_fd, name):
+                if not raced:
+                    raced.append(name)
+                    (out / "scene.glb").unlink()
+                    (out / "scene.glb").write_text("RACED")
+                return real(stage_fd, out_fd, name)
+
+            with mock.patch.object(cli, "_exchange",
+                                   swap_then_exchange):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertIn("changed during install", failure[0])
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "RACED")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             names)
+
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            raced = []
+
+            def dir_then_exchange(stage_fd, out_fd, name):
+                if not raced:
+                    raced.append(name)
+                    (out / "scene.glb").unlink()
+                    (out / "scene.glb").mkdir()
+                    (out / "scene.glb" / "keep").write_text("KEEP")
+                return real(stage_fd, out_fd, name)
+
+            with mock.patch.object(cli, "_exchange",
+                                   dir_then_exchange):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertTrue((out / "scene.glb").is_dir())
+            self.assertEqual(
+                (out / "scene.glb" / "keep").read_text(), "KEEP")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+
+    def test_install_staged_lock_and_renameat2_fallback(self):
+        # Cooperating installs serialize on the output-dir flock;
+        # a held lock fails closed with nothing replaced. Without
+        # renameat2, --force replacement fails closed while new
+        # finals still install by no-replace link.
+        import fcntl
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            held = os.open(out, os.O_RDONLY)
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with mock.patch.object(
+                        cli, "_INSTALL_LOCK_TIMEOUT", 0.2):
+                    failure = cli._install_staged(
+                        out, stage, names, force=True)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure[1], 2)
+                self.assertIn("locked", failure[0])
+                self.assertEqual((out / "scene.glb").read_text(),
+                                 "OLD-GLB")
+            finally:
+                os.close(held)
+            # Lock released: the same install now succeeds and
+            # leaves no lock/backup artifact behind.
+            failure = cli._install_staged(out, stage, names,
+                                          force=True)
+            self.assertIsNone(failure)
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             names)
+
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            with mock.patch.object(cli, "_renameat2_available",
+                                   return_value=False):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure[1], 2)
+                self.assertIn("fail-closed", failure[0])
+                self.assertEqual((out / "scene.glb").read_text(),
+                                 "OLD-GLB")
+                self.assertEqual((out / "scene.png").read_text(),
+                                 "OLD-PNG")
+                # New finals need no renameat2: no-replace link.
+                (out / "scene.glb").unlink()
+                (out / "scene.png").unlink()
+                failure = cli._install_staged(out, stage, names,
+                                              force=False)
+                self.assertIsNone(failure)
+                self.assertEqual((out / "scene.glb").read_bytes(),
+                                 b"glTF-new")
+
+    def test_install_staged_final_recheck_writer_after_install(self):
+        # Copilot major: a writer replacing a final AFTER its
+        # exchange/link identity check must not receive a success
+        # claim (or the staged hash) for the writer's file. Every
+        # final is re-checked before previous outputs are dropped
+        # (rollback) and again before success is claimed.
+        names = ["scene.glb", "scene.png"]
+        # Swapped pair: writer replaces scene.glb after the
+        # second exchange. Old set restored, writer preserved.
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            calls = []
+
+            def exchange_then_replace(stage_fd, out_fd, name):
+                result = real(stage_fd, out_fd, name)
+                calls.append(name)
+                if len(calls) == 2:
+                    (out / "scene.glb").unlink()
+                    (out / "scene.glb").write_text("RACED")
+                return result
+
+            with mock.patch.object(cli, "_exchange",
+                                   exchange_then_replace):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertFalse(failure[2])
+            self.assertIn("scene.glb changed after install",
+                          failure[0])
+            self.assertIn("previous outputs restored", failure[0])
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "OLD-GLB")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "RACED")
+        # Writer deletes a final after the exchange: previous
+        # output preserved beside, the other restored, no success.
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            calls = []
+
+            def exchange_then_delete(stage_fd, out_fd, name):
+                result = real(stage_fd, out_fd, name)
+                calls.append(name)
+                if len(calls) == 2:
+                    (out / "scene.glb").unlink()
+                return result
+
+            with mock.patch.object(cli, "_exchange",
+                                   exchange_then_delete):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertIn("changed after install", failure[0])
+            self.assertIn("preserved beside the final", failure[0])
+            self.assertFalse((out / "scene.glb").exists())
+            self.assertEqual((out / "scene.png").read_text(),
+                             "OLD-PNG")
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-GLB")
+        # Mixed set: scene.glb swapped, scene.png newly linked,
+        # writer replaces the swapped final in between.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out, stage = self._staged_pair(td)
+            (out / "scene.png").unlink()
+            real = cli._exchange
+            done = []
+
+            def exchange_then_replace_mixed(stage_fd, out_fd, name):
+                result = real(stage_fd, out_fd, name)
+                if not done:
+                    done.append(name)
+                    (out / "scene.glb").unlink()
+                    (out / "scene.glb").write_text("RACED")
+                return result
+
+            with mock.patch.object(cli, "_exchange",
+                                   exchange_then_replace_mixed):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "OLD-GLB")
+            self.assertFalse((out / "scene.png").exists())
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "RACED")
+        # Pure linked set (no previous finals): writer replaces
+        # the first final after the second link.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out = td / "out"
+            out.mkdir()
+            stage = td / "stage"
+            stage.mkdir()
+            (stage / "scene.glb").write_bytes(b"glTF-new")
+            (stage / "scene.png").write_bytes(b"\x89PNG-new")
+            real_link = os.link
+            done = []
+
+            def link_then_replace(src, dst, *a, **kw):
+                real_link(src, dst, *a, **kw)
+                if dst == "scene.png" and not done:
+                    done.append(dst)
+                    (out / "scene.glb").unlink()
+                    (out / "scene.glb").write_text("RACED")
+
+            with mock.patch.object(cli.os, "link",
+                                   link_then_replace):
+                failure = cli._install_staged(out, stage, names,
+                                              force=False)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertIn("changed after install", failure[0])
+            self.assertIn("left untouched", failure[0])
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "RACED")
+            self.assertFalse((out / "scene.png").exists())
+        # Writer swaps a final while previous outputs are being
+        # dropped (after the first re-check): still no success,
+        # and the message admits previous outputs are not
+        # restored instead of claiming a clean rollback.
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real_unlink = os.unlink
+            done = []
+
+            def unlink_then_replace(path, *a, **kw):
+                real_unlink(path, *a, **kw)
+                if path == "scene.glb" \
+                        and kw.get("dir_fd") is not None \
+                        and not done:
+                    done.append(path)
+                    (out / "scene.png").unlink()
+                    (out / "scene.png").write_text("RACED-PNG")
+
+            with mock.patch.object(cli.os, "unlink",
+                                   unlink_then_replace):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertIn("changed after install", failure[0])
+            self.assertIn("final verification", failure[0])
+            self.assertIn("not restored", failure[0])
+            self.assertIn("nothing claimed", failure[0])
+            self.assertEqual((out / "scene.glb").read_bytes(),
+                             b"glTF-new")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "RACED-PNG")
+
+    def test_install_staged_rollback_mixed_preserved_and_kept(self):
+        # Copilot minor: mixed rollback state must be combined,
+        # not elif-chosen. When one previous output is preserved
+        # beside the final and another can only be kept in
+        # staging (the sole copy), the message must name BOTH
+        # the preserved backup and the staging directory, as
+        # SECURITY.md promises ("kept and named in the error").
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real_exchange = cli._exchange
+            real_preserve = cli._preserve_unique
+            calls = []
+
+            def exchange_then_race_then_fail(stage_fd, out_fd,
+                                             name):
+                calls.append(name)
+                if len(calls) <= 2:
+                    result = real_exchange(stage_fd, out_fd, name)
+                    if len(calls) == 2:
+                        (out / "scene.glb").unlink()
+                        (out / "scene.glb").write_text("RACED")
+                    return result
+                raise OSError(5, "injected rollback failure")
+
+            def preserve_except_glb(out_fd, stage_fd, stage_name,
+                                    final_name):
+                if final_name == "scene.glb":
+                    return None
+                return real_preserve(out_fd, stage_fd, stage_name,
+                                     final_name)
+
+            with mock.patch.object(cli, "_exchange",
+                                   exchange_then_race_then_fail), \
+                    mock.patch.object(cli, "_preserve_unique",
+                                      preserve_except_glb):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertTrue(failure[2])
+            # Preserved half is named with its backup name...
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.png-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-PNG")
+            self.assertIn("preserved beside the final", failure[0])
+            self.assertIn(preserved[0].name, failure[0])
+            # ...and the kept half names the staging directory
+            # holding the sole copy of the other previous output.
+            self.assertIn("previous output for scene.glb",
+                          failure[0])
+            self.assertIn("kept in staging directory", failure[0])
+            self.assertIn(str(stage), failure[0])
+            self.assertIn("nothing claimed", failure[0])
+            self.assertNotIn("previous outputs restored",
+                             failure[0])
+            self.assertEqual((stage / "scene.glb").read_text(),
+                             "OLD-GLB")
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "RACED")
+            cli._cleanup_stage(stage, keep=failure[2])
+            self.assertEqual((stage / "scene.glb").read_text(),
+                             "OLD-GLB")
+        # Three-way mix: one restored in place, one preserved
+        # beside, one kept in staging -- all three states named.
+        names3 = ["a.txt", "b.txt", "c.txt"]
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out = td / "out"
+            out.mkdir()
+            stage = td / "stage"
+            stage.mkdir()
+            for n in names3:
+                (stage / n).write_text(f"NEW-{n}")
+                (out / n).write_text(f"OLD-{n}")
+            real_exchange = cli._exchange
+            real_preserve = cli._preserve_unique
+            calls = []
+
+            def exchange3(stage_fd, out_fd, name):
+                calls.append(name)
+                if len(calls) <= 3:
+                    result = real_exchange(stage_fd, out_fd, name)
+                    if len(calls) == 3:
+                        (out / "a.txt").unlink()
+                        (out / "a.txt").write_text("RACED-A")
+                    return result
+                if name == "c.txt":
+                    return real_exchange(stage_fd, out_fd, name)
+                raise OSError(5, "injected rollback failure")
+
+            def preserve_except_a(out_fd, stage_fd, stage_name,
+                                  final_name):
+                if final_name == "a.txt":
+                    return None
+                return real_preserve(out_fd, stage_fd, stage_name,
+                                     final_name)
+
+            with mock.patch.object(cli, "_exchange", exchange3), \
+                    mock.patch.object(cli, "_preserve_unique",
+                                      preserve_except_a):
+                failure = cli._install_staged(out, stage, names3,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertTrue(failure[2])
+            self.assertIn("restored in place for c.txt",
+                          failure[0])
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(".5t3d-backup-b.txt-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-b.txt")
+            self.assertIn(preserved[0].name, failure[0])
+            self.assertIn("previous output for a.txt", failure[0])
+            self.assertIn(str(stage), failure[0])
+            self.assertEqual((out / "c.txt").read_text(),
+                             "OLD-c.txt")
+            self.assertEqual((stage / "a.txt").read_text(),
+                             "OLD-a.txt")
+            cli._cleanup_stage(stage, keep=failure[2])
+            self.assertTrue(stage.is_dir())
+
+    def test_install_staged_rollback_writer_replaces_restored(self):
+        # Copilot moderate (fix4): rollback must not claim
+        # "restored" from the staging inode alone. A writer that
+        # replaces a final AFTER its rollback exchange -- here
+        # while the other output is being preserved, so only a
+        # re-check of every restored final before the message is
+        # composed can catch it -- must drop that name from the
+        # restored claim and be named as the writer's file.
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real_exchange = cli._exchange
+            real_preserve = cli._preserve_unique
+            calls = []
+
+            def exchange_then_race_then_fail(stage_fd, out_fd,
+                                             name):
+                calls.append(name)
+                if len(calls) <= 2:
+                    result = real_exchange(stage_fd, out_fd, name)
+                    if len(calls) == 2:
+                        (out / "scene.glb").unlink()
+                        (out / "scene.glb").write_text("RACED")
+                    return result
+                if name == "scene.png":
+                    # Rollback exchange: OLD-PNG back in place.
+                    return real_exchange(stage_fd, out_fd, name)
+                raise OSError(5, "injected rollback failure")
+
+            def preserve_then_writer(out_fd, stage_fd, stage_name,
+                                     final_name):
+                cand = real_preserve(out_fd, stage_fd, stage_name,
+                                     final_name)
+                if final_name == "scene.glb":
+                    # Writer replaces the already-restored final
+                    # during the rest of the rollback.
+                    (out / "scene.png").unlink()
+                    (out / "scene.png").write_text("WRITER-PNG")
+                return cand
+
+            with mock.patch.object(cli, "_exchange",
+                                   exchange_then_race_then_fail), \
+                    mock.patch.object(cli, "_preserve_unique",
+                                      preserve_then_writer):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            # No restored claim for the writer-owned final; the
+            # writer replacement is named honestly instead.
+            self.assertNotIn("restored in place for scene.png",
+                             failure[0])
+            self.assertNotIn("previous outputs restored",
+                             failure[0])
+            self.assertIn("scene.png changed after rollback",
+                          failure[0])
+            self.assertIn("concurrent writer", failure[0])
+            self.assertIn("not restored in place", failure[0])
+            # The preserved half is still named, writer file is
+            # left untouched, and OLD-PNG is not claimed anywhere.
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-GLB")
+            self.assertIn(preserved[0].name, failure[0])
+            self.assertEqual((out / "scene.png").read_text(),
+                             "WRITER-PNG")
+            self.assertEqual((out / "scene.glb").read_text(),
+                             "RACED")
+            self.assertIn("nothing claimed", failure[0])
+        # Immediate variant: writer replaces the final in the
+        # window right after the rollback exchange returns,
+        # before rollback verifies anything.
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real_exchange = cli._exchange
+            calls = []
+
+            def exchange_writer_after_rollback(stage_fd, out_fd,
+                                               name):
+                calls.append(name)
+                if len(calls) <= 2:
+                    result = real_exchange(stage_fd, out_fd, name)
+                    if len(calls) == 2:
+                        (out / "scene.glb").unlink()
+                        (out / "scene.glb").write_text("RACED")
+                    return result
+                if name == "scene.png":
+                    result = real_exchange(stage_fd, out_fd, name)
+                    (out / "scene.png").unlink()
+                    (out / "scene.png").write_text("WRITER-PNG")
+                    return result
+                raise OSError(5, "injected rollback failure")
+
+            with mock.patch.object(
+                    cli, "_exchange",
+                    exchange_writer_after_rollback):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 2)
+            self.assertNotIn("restored in place for scene.png",
+                             failure[0])
+            self.assertNotIn("previous outputs restored",
+                             failure[0])
+            self.assertIn("scene.png changed after rollback",
+                          failure[0])
+            self.assertIn("not restored in place", failure[0])
+            preserved = [p for p in out.iterdir()
+                         if p.name.startswith(
+                             ".5t3d-backup-scene.glb-")]
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "OLD-GLB")
+            self.assertEqual((out / "scene.png").read_text(),
+                             "WRITER-PNG")
+
+    def test_stage_keep_marker_dangling_failure_enospc(self):
+        # Copilot major: keep-marker failure must not delete the
+        # only copy behind a "kept" claim. Dangling marker
+        # symlink counts as keep (no-follow), a planted symlink is
+        # replaced by a regular marker, ENOSPC is reported (not
+        # swallowed) and the explicit keep flag saves the stage.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            stage = td / "stage"
+            stage.mkdir()
+            (stage / "only-copy").write_text("ONLY")
+            os.symlink(td / "missing-target",
+                       stage / ".5t3d-keep")
+            self.assertFalse((stage / ".5t3d-keep").exists())
+            cli._cleanup_stage(stage)
+            self.assertTrue(stage.is_dir())
+            self.assertEqual((stage / "only-copy").read_text(),
+                             "ONLY")
+            # Marking replaces the dangling symlink itself.
+            stage_fd = os.open(stage, os.O_RDONLY)
+            try:
+                self.assertTrue(cli._mark_stage_keep(stage_fd))
+            finally:
+                os.close(stage_fd)
+            self.assertFalse((stage / ".5t3d-keep").is_symlink())
+            self.assertTrue((stage / ".5t3d-keep").is_file())
+            cli._cleanup_stage(stage)
+            self.assertTrue(stage.is_dir())
+            # No marker + no keep flag: cleanup deletes.
+            (stage / ".5t3d-keep").unlink()
+            cli._cleanup_stage(stage)
+            self.assertFalse(stage.exists())
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            stage = td / "stage"
+            stage.mkdir()
+            (stage / "only-copy").write_text("ONLY")
+            real_open = os.open
+
+            def enospc_marker(path, *a, **kw):
+                if str(path) == ".5t3d-keep":
+                    raise OSError(28, "No space left on device")
+                return real_open(path, *a, **kw)
+
+            stage_fd = os.open(stage, os.O_RDONLY)
+            try:
+                with mock.patch.object(cli.os, "open",
+                                       enospc_marker):
+                    self.assertFalse(
+                        cli._mark_stage_keep(stage_fd))
+            finally:
+                os.close(stage_fd)
+            self.assertFalse(os.path.lexists(stage / ".5t3d-keep"))
+            # Explicit keep flag is authoritative without marker.
+            cli._cleanup_stage(stage, keep=True)
+            self.assertEqual((stage / "only-copy").read_text(),
+                             "ONLY")
+        # Integration: preservation fails AND marker creation
+        # fails with ENOSPC. Failure tuple carries keep=True, the
+        # message discloses the marker failure, and cleanup with
+        # that flag leaves the only copy in staging.
+        names = ["scene.glb", "scene.png"]
+        with tempfile.TemporaryDirectory() as td:
+            out, stage = self._staged_pair(Path(td))
+            real = cli._exchange
+            real_open = os.open
+            calls = []
+
+            def fail_install_and_rollback(stage_fd, out_fd, name):
+                calls.append(name)
+                if len(calls) == 1:
+                    return real(stage_fd, out_fd, name)
+                raise OSError(5, "injected failure")
+
+            def enospc_marker(path, *a, **kw):
+                if str(path) == ".5t3d-keep":
+                    raise OSError(28, "No space left on device")
+                return real_open(path, *a, **kw)
+
+            with mock.patch.object(cli, "_exchange",
+                                   fail_install_and_rollback), \
+                    mock.patch.object(cli, "_preserve_unique",
+                                      return_value=None), \
+                    mock.patch.object(cli.os, "open",
+                                      enospc_marker):
+                failure = cli._install_staged(out, stage, names,
+                                              force=True)
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[1], 1)
+            self.assertTrue(failure[2])
+            self.assertIn("kept in staging directory", failure[0])
+            self.assertIn("keep-marker could not be created",
+                          failure[0])
+            self.assertFalse(os.path.lexists(stage / ".5t3d-keep"))
+            cli._cleanup_stage(stage, keep=failure[2])
+            self.assertTrue(stage.is_dir())
+            self.assertEqual((stage / "scene.glb").read_text(),
+                             "OLD-GLB")
+        # Caller wiring: cmd_scene/cmd_reconstruct pass the keep
+        # flag to cleanup in their finally blocks.
+        m = manifest()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            script = td / "tiny.pipe"
+            script.write_text("base = box(1, 1, 1)\n")
+            fake = self._fake_bob(td)
+            checked = {"installed_verified": True,
+                       "binary_path": str(fake), "status":
+                       "INSTALLED-VERIFIED"}
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked), \
+                    mock.patch.object(
+                        cli, "_install_staged",
+                        return_value=("kept in staging", 1, True)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.cmd_scene(
+                    self._scene_args(script, td / "out-keep"), m,
+                    ROOT / "manifest.json", "bob")
+            self.assertEqual(rc, 1)
+            kept = [p for p in (td / "out-keep").iterdir()
+                    if p.name.startswith(".5t3d-stage-")]
+            self.assertEqual(len(kept), 1)
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked), \
+                    mock.patch.object(
+                        cli, "_install_staged",
+                        return_value=("failed", 1, False)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.cmd_scene(
+                    self._scene_args(script, td / "out-drop"), m,
+                    ROOT / "manifest.json", "bob")
+            self.assertEqual(rc, 1)
+            self.assertEqual(list((td / "out-drop").iterdir()), [])
+            scene = td / "scene.json"
+            scene.write_text("{}")
+            solver = td / "solver.py"
+            solver.write_text(
+                "import sys\n"
+                "open(sys.argv[2], 'w').write('{\"ok\": true}')\n")
+
+            class Args:
+                pass
+            a = Args()
+            a.input, a.out = str(scene), str(td / "out-solver")
+            a.force, a.modal, a.json = False, False, True
+            with mock.patch.object(
+                    cli, "check_backend",
+                    return_value={"installed_verified": True,
+                                  "status":
+                                  "INSTALLED-VERIFIED"}), \
+                    mock.patch.object(cli, "expand",
+                                      return_value=solver), \
+                    mock.patch.object(
+                        cli, "_install_staged",
+                        return_value=("kept in staging", 1, True)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.cmd_reconstruct(
+                    a, m, ROOT / "manifest.json")
+            self.assertEqual(rc, 1)
+            kept = [p for p in (td / "out-solver").iterdir()
+                    if p.name.startswith(".5t3d-stage-")]
+            self.assertEqual(len(kept), 1)
+
+    def test_all_or_nothing_wording_not_crash_atomic(self):
+        # Copilot minor: all-or-nothing is install-failure
+        # rollback while alive, not crash atomicity; docs and
+        # code state the partial-set risk and manual recovery.
+        for name in ("README.md", "SECURITY.md"):
+            text = " ".join(
+                (ROOT / name).read_text().replace("*", "").split())
+            self.assertIn("not crash-atomic", text, name)
+            self.assertIn("partial", text, name)
+            self.assertIn(".5t3d-stage-", text, name)
+            self.assertIn("re-run with `--force`", text, name)
+        doc = " ".join(cli._install_staged.__doc__.split())
+        self.assertIn("NOT crash-atomic", doc)
+        self.assertIn("Manual recovery",
+                      cli._install_staged.__doc__)
+        # Residual, stated not hidden: the inode re-check does
+        # not detect in-place (same-inode) content mutation.
+        self.assertIn("in place (same inode", doc)
+        security = " ".join(
+            (ROOT / "SECURITY.md").read_text().split())
+        self.assertIn("in place (same inode", security)
+        self.assertIn("all that apply in a mixed rollback",
+                      security)
+
+    def test_reconstruct_staged_symlink_and_atomic_modal(self):
+        # Solver writes staged, never at the final path: a staged
+        # symlink is rejected no-follow, the victim is untouched,
+        # and a directory modal-job.json target aborts --force
+        # before solution.json is replaced.
+        m = manifest()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            scene = td / "scene.json"
+            scene.write_text("{}")
+            checked = {"installed_verified": True,
+                       "status": "INSTALLED-VERIFIED"}
+
+            def args_for(out, force=False, modal=False):
+                class Args:
+                    pass
+                a = Args()
+                a.input, a.out = str(scene), str(out)
+                a.force, a.modal, a.json = force, modal, True
+                return a
+
+            good = td / "solver.py"
+            good.write_text(
+                "import sys\n"
+                "open(sys.argv[2], 'w').write('{\"ok\": true}')\n")
+            evil = td / "evil.py"
+            victim = td / "victim"
+            victim.write_text("keep")
+            evil.write_text(
+                "import os, sys\n"
+                f"os.symlink({str(victim)!r}, sys.argv[2])\n")
+            with mock.patch.object(cli, "check_backend",
+                                   return_value=checked):
+                with mock.patch.object(cli, "expand",
+                                       return_value=evil), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_reconstruct(
+                        args_for(td / "out-evil"), m,
+                        ROOT / "manifest.json")
+                self.assertEqual(rc, 1)
+                self.assertEqual(victim.read_text(), "keep")
+                self.assertEqual(
+                    list((td / "out-evil").iterdir()), [])
+                # Directory modal target + --force: old solution
+                # survives, nothing half-replaced.
+                out = td / "out-dir"
+                out.mkdir()
+                (out / "solution.json").write_text("OLD-SOLUTION")
+                (out / "modal-job.json").mkdir()
+                with mock.patch.object(cli, "expand",
+                                       return_value=good), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.cmd_reconstruct(
+                        args_for(out, force=True, modal=True), m,
+                        ROOT / "manifest.json")
+                self.assertEqual(rc, 2)
+                self.assertEqual((out / "solution.json").read_text(),
+                                 "OLD-SOLUTION")
+                self.assertTrue((out / "modal-job.json").is_dir())
+                # Success with --modal installs both, no leak.
+                out2 = td / "out-ok"
+                with mock.patch.object(cli, "expand",
+                                       return_value=good), \
+                        contextlib.redirect_stdout(io.StringIO()) as buf:
+                    rc = cli.cmd_reconstruct(
+                        args_for(out2, modal=True), m,
+                        ROOT / "manifest.json")
+                self.assertEqual(rc, 0)
+                rep = json.loads(buf.getvalue())
+                self.assertFalse(rep["modal_sent"])
+                self.assertEqual(
+                    json.loads((out2 / "solution.json").read_text()),
+                    {"ok": True})
+                self.assertFalse(json.loads(
+                    (out2 / "modal-job.json").read_text())["modal_sent"])
+                self.assertEqual(sorted(p.name for p in out2.iterdir()),
+                                 ["modal-job.json", "solution.json"])
+
+    def test_probe_only_labels_and_mit_notice_docs(self):
+        m = manifest()
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            cli.print_backends(m)
+        text = buf.getvalue()
+        self.assertEqual(text.count("executor: local"), 3)
+        self.assertEqual(text.count("executor: probe-only"), 2)
+        self.assertEqual(
+            text.count("executor: none (catalog/job-spec only)"), 10)
+        self.assertIn("Rust3D and RustBlender are probe-only",
+                      m["architecture"])
+        by = {b["id"]: b for b in m["backends"]}
+        for bid in ("bob", "sculta"):
+            self.assertIn("copyright + license notice if redistributed",
+                          by[bid]["license_note"], bid)
+        third = (ROOT / "THIRD-PARTY-LICENSES.md").read_text()
+        self.assertIn("not\nredistribution-ready as-is", third)
+        self.assertIn("1eb7333bbe6519fb262b0d6adef35cf2fdd2a074",
+                      third)
+        self.assertIn("b7079ac750f59270f8466f65af9dbf2e28db71de",
+                      third)
+
+    def test_executor_cli_clean_root_not_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shutil.copy(ROOT / "5t3d.py", root / "5t3d.py")
+            shutil.copy(ROOT / "manifest.json", root / "manifest.json")
+            (root / "examples").mkdir()
+            shutil.copy(ROOT / "examples/tiny.pipe",
+                        root / "examples/tiny.pipe")
+            r = run("bob", "examples/tiny.pipe", "--out", "out",
+                    cwd=root)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("NOT INSTALLED", r.stderr)
+            self.assertFalse((root / "out/scene.glb").exists())
+            # Symlink script and bad render size: exit 2.
+            os.symlink(root / "examples/tiny.pipe", root / "link.pipe")
+            r = run("bob", "link.pipe", "--out", "out", cwd=root)
+            self.assertEqual(r.returncode, 2)
+            r = run("bob", "examples/tiny.pipe", "--out", "out",
+                    "--width", "99999", cwd=root)
+            self.assertEqual(r.returncode, 2)
+            r = run("status", "--json", "--no-version-probe", cwd=root)
+            self.assertEqual(r.returncode, 1)
+            rep = json.loads(r.stdout)
+            self.assertEqual(rep["executor_ready"], 0)
+            self.assertEqual(rep["installed_verified"], 0)
+
+    def test_agents_and_examples_contract(self):
+        agents = (ROOT / "AGENTS.md").read_text()
+        for needle in ("status --json", "install.py bob",
+                       "install.py sculta", "Do not edit `manifest.json`",
+                       "Never claim READY when the exit code is not 0",
+                       "modal_sent:false", "examples/tiny.pipe"):
+            self.assertIn(needle, agents)
+        examples = (ROOT / "examples/README.md").read_text()
+        self.assertIn("python3 5t3d.py bob examples/tiny.pipe "
+                      "--out out/", examples)
+        self.assertIn("python3 5t3d.py sculta examples/tiny.pipe "
+                      "--out out-sculta/", examples)
+        tiny = (ROOT / "examples/tiny.pipe").read_text()
+        self.assertIn("box(", tiny)
+        self.assertNotIn("load(", tiny)
+        self.assertNotIn("world(", tiny)
+
 
 
 class TestNoLeaks(unittest.TestCase):
@@ -1626,9 +3004,10 @@ class TestNoLeaks(unittest.TestCase):
         banned = ("nassa" + "urus", "trel" + "lis", "pas" + "cal",
                   "anii" + "chan", "modal" + ".com/apps",
                   "workspace" + "/projects", "/ho" + "me/")
-        names = ("manifest.json", "README.md", "5t3d.py", "install.py",
-                 "SECURITY.md", "THIRD-PARTY-LICENSES.md",
+        names = ("manifest.json", "README.md", "AGENTS.md", "5t3d.py",
+                 "install.py", "SECURITY.md", "THIRD-PARTY-LICENSES.md",
                  "CONTRIBUTING.md", "LICENSE", "NOTICE.md",
+                 "examples/README.md", "examples/tiny.pipe",
                  "tests/test_5t3d.py")
         blob = ""
         for name in names:
